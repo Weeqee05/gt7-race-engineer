@@ -54,7 +54,9 @@ def load_trace(db, session, lap):
     prev = None
     elapsed = 0.0
     for f in db.frames(lid=lap["id"]):
-        if f.active:
+        if f.active or (
+            session["mode"] == "reference" and f.clock_ms is not None and not f.flags & 6
+        ):
             if prev is not None and prev.active:
                 elapsed += max(0, f.t - prev.t)
             clock = f.clock_ms / 1000 if f.clock_ms is not None else elapsed

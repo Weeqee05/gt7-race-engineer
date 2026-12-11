@@ -247,6 +247,7 @@ class Archive:
     def import_reference(self, path, driver=""):
         """Reconstruct a single recorded session from a GT7 Race Engineer JSON export."""
         from .analysis import load_trace
+        from .leaderboard import REPLAY_LAP_NOTE, FlyingLap
         from .recording import Recorder
 
         with Path(path).open("rb") as file:
@@ -269,35 +270,57 @@ class Archive:
                 raise ValueError
         except (ValueError, KeyError, TypeError, RecursionError):
             raise ValueError("Нужен JSON с реальной телеметрией из GT7 Race Engineer.") from None
+        exported_laps = data.get("laps")
+        replay_result = None
+        if (
+            session["mode"] == "reference"
+            and isinstance(exported_laps, list)
+            and len(exported_laps) == 1
+        ):
+            lap = exported_laps[0]
+            if isinstance(lap, dict) and lap.get("note") == REPLAY_LAP_NOTE:
+                replay_result = lap.get("ms")
+                if type(replay_result) is not int or not 10000 <= replay_result <= 30 * 60 * 1000:
+                    raise ValueError("Некорректное время круга из повтора.")
         del content
+
+        def decoded_frames():
+            previous = -1.0
+            for index, record in enumerate(frames, 1):
+                try:
+                    t = record["t"]
+                    packet = record["packet_base64"]
+                    if (
+                        type(t) not in (float, int)
+                        or not math.isfinite(t)
+                        or not 0 <= t <= 604800
+                        or t < previous
+                        or not isinstance(packet, str)
+                        or len(packet) > 492
+                    ):
+                        raise ValueError
+                    f = parse(base64.b64decode(packet, validate=True), float(t))
+                    if f.car <= 0:
+                        raise ValueError
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    raise ValueError(f"Некорректный кадр телеметрии №{index}.") from None
+                previous = t
+                yield f
+
+        if replay_result is not None:
+            replay = FlyingLap(replay_result)
+            for f in decoded_frames():
+                replay.feed(f)
+            return replay.save(self, track[:100], driver, started=started)
 
         reason = "Импортированный эталон"
         if driver.strip():
             reason += " · " + driver.strip()[:80]
         recorder = Recorder(self, "reference", track[:100])
-        previous = -1.0
         self._batch = True
         try:
             with self.db:
-                for index, record in enumerate(frames, 1):
-                    try:
-                        t = record["t"]
-                        packet = record["packet_base64"]
-                        if (
-                            type(t) not in (float, int)
-                            or not math.isfinite(t)
-                            or not 0 <= t <= 604800
-                            or t < previous
-                            or not isinstance(packet, str)
-                            or len(packet) > 492
-                        ):
-                            raise ValueError
-                        f = parse(base64.b64decode(packet, validate=True), float(t))
-                        if f.car <= 0:
-                            raise ValueError
-                    except (ValueError, KeyError, TypeError, OverflowError):
-                        raise ValueError(f"Некорректный кадр телеметрии №{index}.") from None
-                    previous = t
+                for f in decoded_frames():
                     recorder.feed(f)
                     if recorder.last_sid is not None:
                         raise ValueError("Файл должен содержать один непрерывный заезд.")
@@ -308,6 +331,32 @@ class Archive:
                     raise ValueError("В записи нет полного круга от старта до финиша.")
                 self.db.execute("UPDATE sessions SET started=? WHERE id=?", (started, sid))
                 load_trace(self, self.session(sid), min(laps, key=lambda lap: lap["ms"]))
+            return sid
+        finally:
+            self._batch = False
+
+    def save_leaderboard_lap(self, track, driver, result_ms, frames, *, started=None):
+        from time import time
+
+        from .analysis import load_trace
+        from .leaderboard import REPLAY_LAP_NOTE
+
+        reason = "Повтор из рейтинга GT7"
+        if driver.strip():
+            reason += " · " + driver.strip()[:80]
+        self._batch = True
+        try:
+            with self.db:
+                first, last = frames[0], frames[-1]
+                sid = self.begin(
+                    "reference", track, first.car, time() if started is None else started
+                )
+                lid = self.start_lap(sid, first.lap, first.t)
+                for offset in range(0, len(frames), 90):
+                    self.append(sid, lid, frames[offset : offset + 90])
+                self.end_lap(lid, last.t, result_ms, True, None, REPLAY_LAP_NOTE)
+                self.end(sid, last.t, reason)
+                load_trace(self, self.session(sid), self.laps(sid)[0])
             return sid
         finally:
             self._batch = False

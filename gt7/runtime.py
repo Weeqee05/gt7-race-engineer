@@ -13,6 +13,7 @@ import numpy as np
 
 from .analysis import live_delta, load_trace
 from .engineer import Engineer
+from .leaderboard import FlyingLap
 from .network import Diagnostics, Receiver
 from .recording import Recorder
 from .storage import Archive
@@ -126,6 +127,61 @@ class Runtime:
         self._new("live", "Ожидание ответа PS5", track)
         self.worker = Thread(target=self._capture, args=(track, options), name="gt7-recorder")
         self.worker.start()
+
+    def start_leaderboard(self, settings, driver, result_ms):
+        host, track = settings["host"], settings["track"]
+        self._new("leaderboard", "Ожидание повтора с PS5", track)
+        self.worker = Thread(
+            target=self._capture_leaderboard,
+            args=(host, track, driver, result_ms),
+            name="gt7-leaderboard",
+        )
+        self.worker.start()
+
+    def _capture_leaderboard(self, host, track, driver, result_ms):
+        lap = FlyingLap(result_ms)
+        status = "Нет полного круга. Проверьте время и запустите повтор с начала."
+        try:
+            with closing(Receiver(host, "C")) as receiver:
+                generation = 0
+                last_view = 0.0
+                while not self.stop_event.is_set():
+                    frame = receiver.poll()
+                    diag = replace(receiver.diag)
+                    with self.lock:
+                        self.diag = diag
+                    if generation != diag.reset:
+                        generation = diag.reset
+                        lap.reset()
+                        self.update(frame=None, elapsed=None)
+                    if frame is None:
+                        if not diag.host:
+                            self.update(status=diag.status)
+                        continue
+                    lap.feed(frame)
+                    if lap.ready:
+                        with closing(Archive(self.folder)) as db:
+                            sid = lap.save(db, track, driver)
+                        self.update(sid=sid)
+                        status = "Эталон из повтора сохранён в истории"
+                        break
+                    now = monotonic()
+                    if now - last_view >= 1 / 30:
+                        last_view = now
+                        elapsed = frame.clock_ms / 1000 if frame.clock_ms is not None else None
+                        message = (
+                            "Запись круга из повтора"
+                            if lap.frames
+                            else "Ожидание старта круга и таймера формата C"
+                        )
+                        self.show_frame(frame, status=message, elapsed=elapsed)
+        except Exception as exc:
+            self._error(exc)
+            status = "Ошибка при записи повтора"
+        finally:
+            self.update(mode="idle", status=status)
+            self.events.put(("leaderboard_result", status))
+            self.changed()
 
     def _capture(self, track, opt):
         queue = Queue(maxsize=4096)

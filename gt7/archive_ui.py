@@ -43,7 +43,8 @@ class History(Page):
         super().__init__("История гонок")
         self.app = app
         self.records = []
-        self.head.addWidget(button("Импорт эталона", self.import_reference, "primary"))
+        self.head.addWidget(button("Записать повтор PS5", app.record_leaderboard, "primary"))
+        self.head.addWidget(button("Импорт эталона", self.import_reference, "quiet"))
         self.head.addWidget(button("Копия базы", self.backup, "quiet"))
         self.find = QLineEdit()
         self.find.setPlaceholderText("Поиск по трассе, автомобилю, дате или номеру…")

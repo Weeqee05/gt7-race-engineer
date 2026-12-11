@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QMainWindow,
     QScrollArea,
     QStackedWidget,
@@ -23,6 +24,7 @@ from .archive_ui import CoachPage, History, Stats, duration
 from .cockpit import Cockpit
 from .compare_ui import ComparePage, MapPage
 from .home import Home
+from .leaderboard import parse_result
 from .local_voice import Radio
 from .runtime import Runtime
 from .settings import ASSETS
@@ -287,6 +289,39 @@ class Window(QMainWindow):
         self.go(1)
         self.tick()
 
+    def record_leaderboard(self):
+        if self.rt.state()[0].mode != "idle":
+            self.notice("Остановите текущую запись или воспроизведение.")
+            return
+        track, ok = QInputDialog.getText(
+            self, "Запись повтора из рейтинга", "Название трассы", text=self.cfg.values["track"]
+        )
+        if not ok:
+            return
+        value, ok = QInputDialog.getText(
+            self,
+            "Запись повтора из рейтинга",
+            "Введите время круга из таблицы лидеров (например, 1:32.456).",
+        )
+        if not ok:
+            return
+        try:
+            result = parse_result(value)
+        except ValueError as exc:
+            self.notice(str(exc))
+            return
+        driver, ok = QInputDialog.getText(
+            self, "Запись повтора из рейтинга", "Имя гонщика (необязательно)."
+        )
+        if ok:
+            self.radio.pending.clear()
+            self.rt.start_leaderboard(
+                {**self.cfg.values, "track": track.strip()[:100]}, driver, result
+            )
+            self.go(1)
+            self.tick()
+            self.notice("Запустите полный повтор гонщика на PS5 и досмотрите до финиша.")
+
     def play(self, s):
         if not s["closed"]:
             self.notice("Завершите запись перед повтором.")
@@ -336,11 +371,14 @@ class Window(QMainWindow):
                 self.map_page.render(trail, v.frame)
         self.clock.setText(strftime("%H:%M"))
         replay = v.mode == "replay"
+        recording_reference = v.mode == "leaderboard"
         self.badge.setText(
             "●   "
             + (
                 "Повтор записи"
                 if replay
+                else "Запись повтора PS5"
+                if recording_reference
                 else (d.host or "Ожидание PS5")
                 if v.mode == "live"
                 else "Консоль отключена"
@@ -352,6 +390,8 @@ class Window(QMainWindow):
         self.source_title.setText(
             ("ЭТАЛОН · ПОВТОР" if source and source["mode"] == "reference" else "ПОВТОР")
             if replay
+            else "ЭТАЛОН · ЗАПИСЬ"
+            if recording_reference
             else "PS5 · LIVE"
         )
         self.stream_text.setVisible(not replay)
@@ -368,7 +408,7 @@ class Window(QMainWindow):
                 category, msg = self.rt.events.get_nowait()
             except Empty:
                 break
-            if category == "error":
+            if category in ("error", "leaderboard_result"):
                 self.notice(msg)
             elif v.mode == "live":
                 self.radio.submit(category, msg)
