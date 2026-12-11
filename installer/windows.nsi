@@ -19,10 +19,10 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
-VIProductVersion "1.3.0.0"
+VIProductVersion "1.4.0.0"
 VIAddVersionKey /LANG=1049 "ProductName" "GT7 Race Engineer"
 VIAddVersionKey /LANG=1049 "FileDescription" "Установка GT7 Race Engineer"
-VIAddVersionKey /LANG=1049 "FileVersion" "1.3.0"
+VIAddVersionKey /LANG=1049 "FileVersion" "1.4.0"
 VIAddVersionKey /LANG=1049 "LegalCopyright" "GT7 Race Engineer"
 Section
   SetShellVarContext current
@@ -31,7 +31,7 @@ Section
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\GT7 Race Engineer.lnk" "$INSTDIR\GT7RaceEngineer.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GT7RaceEngineer" "DisplayName" "GT7 Race Engineer"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GT7RaceEngineer" "DisplayVersion" "1.3.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GT7RaceEngineer" "DisplayVersion" "1.4.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GT7RaceEngineer" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GT7RaceEngineer" "DisplayIcon" "$INSTDIR\GT7RaceEngineer.exe"
 SectionEnd

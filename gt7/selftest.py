@@ -191,6 +191,18 @@ def exercise(qapp, w):
     dest = Path(w.folder) / "check.csv"
     w.db.export(s["id"], dest)
     require(dest.stat().st_size > 10000, "Экспорт CSV не содержит кадров")
+    w.go(6)
+    w.history.rows.clearSelection()
+    w.history.rows.selectRow(own_row)
+    w.rt.update(mode="qualifying")
+    w.history.replay()
+    require(
+        w.rt.state()[0].mode == "qualifying"
+        and w.rt.replay is None
+        and "Остановите запись PS5" in w.toast.text(),
+        "Повтор из истории прервал запись квалификации",
+    )
+    w.rt.update(mode="idle")
     w.play(s)
     w.rt.replay.control(paused=True, position=10)
     wait(lambda: w.rt.state()[0].paused and abs(w.rt.state()[0].playhead - 10) < 0.1)

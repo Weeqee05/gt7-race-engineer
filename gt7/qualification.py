@@ -25,10 +25,10 @@ class WeeklyResult:
 def weekly_result(db, event):
     if event is None:
         return WeeklyResult(None, False)
-    lap = db.best_qualifying_lap(event["id"])
+    recorded = db.qualifying_record(event["id"])
     manual = event["manual_ms"]
-    if lap is not None and (manual is None or lap["ms"] <= manual):
-        return WeeklyResult(lap["ms"], True)
+    if recorded is not None and (manual is None or recorded <= manual):
+        return WeeklyResult(recorded, True)
     return WeeklyResult(manual, False)
 
 

@@ -416,6 +416,8 @@ class Runtime:
                             self.view.dropped += 1
 
     def start_replay(self, session, speed=1, *, position=0, paused=False):
+        if self.state()[0].mode in ("live", "qualifying", "leaderboard"):
+            raise ValueError("Остановите запись PS5 перед просмотром повтора.")
         if not session["closed"]:
             raise ValueError("Завершите запись перед повтором")
         self._new("replay", "Воспроизведение", session["track"], session["id"])

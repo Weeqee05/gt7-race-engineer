@@ -82,6 +82,23 @@ COMMIT;
 """
 
 
+QUALIFYING_RECORD_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS qualifying_records (
+    event_id INTEGER PRIMARY KEY REFERENCES qualifying_events(id) ON DELETE CASCADE,
+    ms INTEGER NOT NULL CHECK(ms > 0)
+);
+INSERT OR IGNORE INTO qualifying_records(event_id,ms)
+SELECT qs.event_id, MIN(l.ms)
+FROM qualifying_laps q JOIN laps l ON l.id=q.lid
+JOIN qualifying_sessions qs ON l.sid=qs.sid
+WHERE l.full=1 AND l.ms>0
+GROUP BY qs.event_id;
+PRAGMA user_version=4;
+COMMIT;
+"""
+
+
 SUMMARY = """
  SELECT s.*, COUNT(CASE WHEN l.full=1 THEN 1 END) AS laps,
  MIN(CASE WHEN l.full=1 THEN l.ms END) AS best,
@@ -109,7 +126,10 @@ class Archive:
             version = 2
         if version == 2:
             self.db.executescript(QUALIFYING_SCHEMA)
-        elif version != 3:
+            version = 3
+        if version == 3:
+            self.db.executescript(QUALIFYING_RECORD_SCHEMA)
+        elif version != 4:
             self.db.close()
             raise ValueError("Эта база создана другой версией приложения")
 
@@ -168,6 +188,31 @@ class Archive:
             (sid,),
         ).fetchone()
 
+    def rename_qualifying_track(self, event_id, track):
+        track = track.strip()[:100]
+        if not track:
+            raise ValueError("Укажите трассу и её конфигурацию.")
+        with self.db:
+            updated = self.db.execute(
+                """UPDATE qualifying_events SET track=? WHERE id=? AND NOT EXISTS (
+                       SELECT 1 FROM qualifying_sessions qs JOIN sessions s ON s.id=qs.sid
+                       WHERE qs.event_id=? AND s.closed=0)""",
+                (track, event_id, event_id),
+            )
+            if not updated.rowcount:
+                raise ValueError("Остановите запись квалификации перед изменением трассы.")
+            self.db.execute(
+                """DELETE FROM pinned_laps WHERE track<>? AND lid IN (
+                       SELECT l.id FROM laps l JOIN qualifying_sessions qs ON l.sid=qs.sid
+                       WHERE qs.event_id=?)""",
+                (track_key(track), event_id),
+            )
+            self.db.execute(
+                "UPDATE sessions SET track=? WHERE id IN "
+                "(SELECT sid FROM qualifying_sessions WHERE event_id=?)",
+                (track, event_id),
+            )
+
     def set_qualifying_time(self, event_id, ms):
         if ms is not None and not 10000 <= ms <= 30 * 60 * 1000:
             raise ValueError("Время должно быть от 0:10.000 до 30:00.000.")
@@ -182,6 +227,19 @@ class Archive:
                    WHERE l.id=? AND l.sid=? AND l.full=1 AND l.ms>0""",
                 (lid, sid),
             )
+            self.db.execute(
+                """INSERT INTO qualifying_records(event_id,ms)
+                   SELECT qs.event_id, l.ms FROM qualifying_laps q JOIN laps l ON q.lid=l.id
+                   JOIN qualifying_sessions qs ON l.sid=qs.sid WHERE l.id=? AND l.sid=?
+                   ON CONFLICT(event_id) DO UPDATE SET ms=MIN(qualifying_records.ms,excluded.ms)""",
+                (lid, sid),
+            )
+
+    def qualifying_record(self, event_id):
+        result = self.db.execute(
+            "SELECT ms FROM qualifying_records WHERE event_id=?", (event_id,)
+        ).fetchone()
+        return result["ms"] if result else None
 
     def best_qualifying_lap(self, event_id, car=None):
         return self.db.execute(
@@ -362,6 +420,7 @@ class Archive:
         session = self.session(sid)
         if not session:
             raise ValueError("Сессия не найдена")
+        event = self.qualifying_event_for_session(sid)
         names = [f.name for f in fields(Frame) if f.name != "raw"]
         path = Path(path)
         if path.resolve() == self.path.resolve():
@@ -386,9 +445,14 @@ class Archive:
                             if name in scales
                             else [name]
                         )
-                    writer.writerow(["session", "mode", "track", *headers, "format"])
+                    header = ["session", "mode", "track"]
+                    prefix = [sid, session["mode"], session["track"]]
+                    if event:
+                        header.extend(("qualifying_week", "qualifying_slot"))
+                        prefix.extend((event["week"], event["slot"]))
+                    writer.writerow([*header, *headers, "format"])
                     for f in self.frames(sid=sid):
-                        row = [sid, session["mode"], session["track"]]
+                        row = prefix.copy()
                         for name in names:
                             value = getattr(f, name)
                             row.extend(value if name in scales else [value])
@@ -400,6 +464,8 @@ class Archive:
                         "laps": [dict(l) for l in self.laps(sid)],
                         "notes": [dict(n) for n in self.notes(sid, -1)],
                     }
+                    if event:
+                        meta["qualification"] = {"week": event["week"], "slot": event["slot"]}
                     output.write(json.dumps(meta, ensure_ascii=False)[:-1] + ', "frames":[')
                     for i, f in enumerate(self.frames(sid=sid)):
                         record = {k: getattr(f, k) for k in names}

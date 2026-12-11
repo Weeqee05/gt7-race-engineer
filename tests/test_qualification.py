@@ -1,7 +1,11 @@
+import csv
+import json
 import math
+import sqlite3
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from struct import pack_into
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +15,7 @@ from gt7.protocol import parse
 from gt7.qualification import QualificationCandidate, race_detected, weekly_result
 from gt7.runtime import Runtime
 from gt7.settings import DEFAULT
-from gt7.storage import Archive
+from gt7.storage import PIN_SCHEMA, QUALIFYING_SCHEMA, SCHEMA, Archive
 from tests.test_runtime import wait_for
 
 
@@ -24,6 +28,69 @@ def frames(source, car):
 
 
 class QualificationTest(unittest.TestCase):
+    def test_rename_and_export_weekly_event(self):
+        with TemporaryDirectory() as folder, closing(Archive(folder)) as db:
+            week = "2026-12-07"
+            event = db.open_qualifying_event(week, "B", "Sever")
+            db.rename_qualifying_track(event["id"], "Север")
+            event = db.open_qualifying_event(week, "B", "Север")
+            other = db.open_qualifying_event(week, "A", "Север")
+            sid = db.begin("qualifying", event["track"], 24, 1, event_id=event["id"])
+            lid = db.start_lap(sid, 1, 0)
+            db.append(sid, lid, [next(frames(Demo(1), 24))])
+            with self.assertRaisesRegex(ValueError, "Остановите запись"):
+                db.rename_qualifying_track(event["id"], "Север — полный")
+            db.end_lap(lid, 90, 90000, True, None, "Полный круг")
+            db.confirm_qualifying_lap(sid, lid)
+            db.end(sid, 90, "Запись остановлена")
+
+            db.rename_qualifying_track(event["id"], "Север — полный")
+            self.assertEqual(db.session(sid)["track"], "Север — полный")
+            self.assertEqual(db.qualifying_event_for_session(sid)["track"], "Север — полный")
+            self.assertEqual(db.qualifying_event(week, "A")["track"], other["track"])
+            path = Path(folder) / "qualifying.json"
+            db.export(sid, path)
+            exported = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(exported["qualification"], {"week": week, "slot": "B"})
+            self.assertTrue(exported["frames"][0]["packet_base64"])
+            path = path.with_suffix(".csv")
+            db.export(sid, path)
+            with path.open(encoding="utf-8-sig", newline="") as file:
+                row = next(csv.DictReader(file))
+            self.assertEqual((row["qualifying_week"], row["qualifying_slot"]), (week, "B"))
+            self.assertEqual(row["track"], "Север — полный")
+
+            db.delete(sid)
+            self.assertIsNone(db.best_qualifying_lap(event["id"], 24))
+            self.assertEqual(weekly_result(db, event).ms, 90000)
+            self.assertEqual(db.qualifying_runs(event["id"]), [])
+
+    def test_migrates_preexisting_weekly_best_before_its_telemetry_is_deleted(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "telemetry.sqlite3"
+            with closing(sqlite3.connect(path)) as original:
+                original.executescript(SCHEMA + PIN_SCHEMA + QUALIFYING_SCHEMA)
+                with original:
+                    original.executescript("""
+                        INSERT INTO qualifying_events(id,week,slot,track,manual_ms)
+                        VALUES (1,'2026-12-07','A','Север',92000);
+                        INSERT INTO sessions(id,started,mode,track,car,closed)
+                        VALUES (1,0,'qualifying','Север',24,1);
+                        INSERT INTO qualifying_sessions(sid,event_id) VALUES (1,1);
+                        INSERT INTO laps(id,sid,number,t0,t1,ms,full)
+                        VALUES (1,1,1,0,90,90000,1), (2,1,2,90,179,89000,1);
+                        INSERT INTO qualifying_laps(lid) VALUES (1);
+                    """)
+            with closing(Archive(folder)) as updated:
+                self.assertEqual(
+                    weekly_result(updated, updated.qualifying_event("2026-12-07", "A")).ms, 90000
+                )
+                updated.delete(1)
+            with closing(Archive(folder)) as reopened:
+                event = reopened.qualifying_event("2026-12-07", "A")
+                self.assertEqual(weekly_result(reopened, event).ms, 90000)
+                self.assertEqual(event["manual_ms"], 92000)
+
     def test_weekly_result_ignores_slower_or_unconfirmed_laps_and_other_events(self):
         with TemporaryDirectory() as folder, closing(Archive(folder)) as db:
             event = db.open_qualifying_event("2026-12-07", "B", "Север")

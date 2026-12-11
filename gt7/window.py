@@ -339,13 +339,20 @@ class Window(QMainWindow):
             self.notice("Запустите полный повтор гонщика на PS5 и досмотрите до финиша.")
 
     def play(self, s):
-        if not s["closed"]:
-            self.notice("Завершите запись перед повтором.")
-            return
+        if self.start_replay(s):
+            self.go(1)
+            self.tick()
+
+    def start_replay(self, session, *, position=0, paused=False):
+        try:
+            self.rt.start_replay(
+                session, self.rates.currentData(), position=position, paused=paused
+            )
+        except ValueError as exc:
+            self.notice(str(exc))
+            return False
         self.radio.pending.clear()
-        self.rt.start_replay(s, self.rates.currentData())
-        self.go(1)
-        self.tick()
+        return True
 
     def seek_active_replay(self, sid, position):
         player = self.rt.replay
@@ -355,19 +362,14 @@ class Window(QMainWindow):
         return False
 
     def play_comparison_point(self, sid, position):
-        state, _ = self.rt.state()
-        if state.mode in ("live", "qualifying", "leaderboard"):
-            self.notice("Остановите запись PS5 перед просмотром повтора.")
-            return
         if self.seek_active_replay(sid, position):
             return
         session = self.db.session(sid)
-        if not session or not session["closed"]:
+        if not session:
             self.notice("Повтор доступен после завершения заезда.")
             return
-        self.radio.pending.clear()
-        self.rt.start_replay(session, self.rates.currentData(), position=position, paused=True)
-        self.tick()
+        if self.start_replay(session, position=position, paused=True):
+            self.tick()
 
     def stop(self):
         self.rt.stop()

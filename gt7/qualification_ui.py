@@ -1,7 +1,7 @@
 """Sport Mode event selection and the local weekly qualifying result."""
 
 from PySide6.QtCore import QDate
-from PySide6.QtWidgets import QComboBox, QDateEdit, QLineEdit
+from PySide6.QtWidgets import QComboBox, QDateEdit, QInputDialog, QLineEdit
 
 from .analysis import laptime
 from .home import stamp
@@ -30,10 +30,11 @@ class QualificationPage(Page):
         self.track = QLineEdit(app.cfg.values["track"])
         self.track.setMaxLength(100)
         self.track.setPlaceholderText("Трасса и конфигурация из меню GT7")
+        self.rename = button("Исправить название", self.rename_track, "quiet")
         lay.addLayout(
             row(label("Гонка"), self.slot, label("Начало недели события"), self.week, None)
         )
-        lay.addLayout(row(label("Трасса"), self.track))
+        lay.addLayout(row(label("Трасса"), self.track, self.rename))
         lay.addWidget(
             label(
                 "Выберите гонку A, B или C и дату начала её текущей ротации. В GT7 запустите «Квалификационный заезд».",
@@ -90,10 +91,11 @@ class QualificationPage(Page):
                 laptime(event["manual_ms"]) if event and event["manual_ms"] else ""
             )
         self.track.setReadOnly(event is not None)
+        self.rename.setVisible(event is not None)
         result = weekly_result(self.app.db, event)
         self.best.value.setText(laptime(result.ms))
         self.best.detail.setText(
-            "Подтверждено таймером GT7 в записи"
+            "Сохранено по телеметрии GT7"
             if result.recorded
             else "Внесено вручную из таблицы GT7"
             if result.ms is not None
@@ -114,6 +116,30 @@ class QualificationPage(Page):
                 ],
                 session["id"],
             )
+
+    def rename_track(self):
+        if self.app.rt.state()[0].mode == "qualifying":
+            self.status.setText("Остановите запись квалификации перед изменением трассы.")
+            return
+        event = self.app.db.qualifying_event(*self.event_key())
+        if not event:
+            return
+        track, ok = QInputDialog.getText(
+            self,
+            "Трасса недельного события",
+            "Укажите правильное название и конфигурацию для всех записей события.",
+            text=event["track"],
+        )
+        if not ok:
+            return
+        try:
+            self.app.db.rename_qualifying_track(event["id"], track)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.track.setText(track.strip()[:100])
+        self.status.setText("Название трассы обновлено во всех попытках события.")
+        self.app.refresh()
 
     def save_time(self):
         if self.app.rt.state()[0].mode == "qualifying":
