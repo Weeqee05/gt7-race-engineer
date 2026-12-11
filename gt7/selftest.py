@@ -27,6 +27,7 @@ def exercise(qapp, w):
         raise RuntimeError("Истекло время проверки интерфейса")
 
     require(not w.db.sessions(), "Для самопроверки нужна временная база")
+    require(w.home.results.isHidden(), "Главная без записей показывает пустые показатели")
     demo = Demo(3)
     coach = Engineer(w.db, lambda *_: None)
     rec = Recorder(w.db, "live", TRACK, coach.complete_lap, coach.finish)
@@ -39,6 +40,21 @@ def exercise(qapp, w):
     s = w.db.session(rec.last_sid)
     require(s["laps"] == 3 and bool(s["report"]), "Отчёт по трём кругам не записан")
     w.refresh()
+    wait(lambda: w.home.overview.section is not None)
+    highlighted = w.home.overview.section
+    region = w.home.overview.comparison.regions[highlighted]
+    require(not w.home.chart.isHidden(), "Карта заезда не отображается")
+    require(len(w.home.art.highlight) >= 2, "На карте не выделен участок")
+    w.home.analyse.click()
+    require(w.stack.currentIndex() == 2, "Разбор не открыл анализ кругов")
+    require(w.compare_page.sector.currentIndex() == highlighted, "Выбран другой участок")
+    x_min, x_max = w.compare_page.graph.viewRange()[0]
+    require(
+        x_min <= region.start
+        and x_max >= region.end
+        and x_max - x_min < w.home.overview.comparison.ref.distance[-1],
+        "График не приблизил нужный участок",
+    )
     w.go(6)
     w.history.find.setText(TRACK)
     path = Path(w.folder) / "reference.json"
@@ -57,6 +73,11 @@ def exercise(qapp, w):
     wait(
         lambda: w.history.rows.rowCount() == 2 and w.history.ids() and w.history.ids()[0] != s["id"]
     )
+    wait(
+        lambda: w.home.overview.comparison is not None
+        and w.home.overview.comparison.ref.mode == "reference"
+    )
+    require(w.home.delta.text() == "+0.000 с", "На главной нет разницы к загруженному эталону")
     for row_index in range(w.history.rows.rowCount()):
         for col in range(w.history.rows.columnCount()):
             w.history.rows.item(row_index, col).setSelected(True)

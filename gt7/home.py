@@ -1,10 +1,11 @@
 import time
 
-from PySide6.QtWidgets import QGridLayout
+from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from .analysis import laptime
+from .overview import Overview, compatible_reference, load_overview
 from .settings import car_name
-from .widgets import CircuitArt, Metric, Page, button, card, label, row
+from .widgets import ACCENT, MINT, CircuitArt, Page, button, card, label, row
 
 
 def stamp(epoch):
@@ -15,139 +16,223 @@ class Home(Page):
     def __init__(self, app):
         super().__init__("Обзор заезда")
         self.app = app
-        self.head.addWidget(button("Подключить PS5", app.connect_ps5, "primary"))
-        self.body.addWidget(label("Подключите PS5, чтобы записать круги на трассе.", "muted"))
-        hero, content = card()
-        self.hero_kicker = label("ТЕЛЕМЕТРИЯ PS5", "accent")
-        self.track = label("Нет записи", "title", True)
-        self.car = label("Консоль отключена", "muted", True)
-        self.mode = label("Карта появится после записи заезда", "small", True)
-        from PySide6.QtWidgets import QVBoxLayout
+        self.record = None
+        self.summary_key = None
+        self.overview = Overview()
+        self.connect = button("Подключить PS5", app.connect_ps5, "primary")
+        self.record_replay = button("Записать повтор PS5", app.record_leaderboard, "quiet")
+        self.head.addWidget(self.record_replay)
+        self.head.addWidget(self.connect)
 
+        self.connection, lay = card()
+        self.connection.setObjectName("connectionCard")
+        lay.setContentsMargins(21, 17, 21, 17)
+        self.connection_status = label("PS5 отключена", "h2")
+        self.connection_hint = label(
+            "Подключите ПК и PS5 к одной сети. Приложение найдёт консоль или примет её IP из настроек.",
+            "muted",
+            True,
+        )
+        self.network_settings = button("Настройки сети", lambda: app.go(8), "quiet")
+        text = QVBoxLayout()
+        text.setSpacing(5)
+        text.addWidget(self.connection_status)
+        text.addWidget(self.connection_hint)
+        lay.addLayout(row(text, None, self.network_settings))
+        self.body.addWidget(self.connection)
+
+        self.results = QWidget()
+        columns = row()
+        columns.setSpacing(13)
+        columns.setContentsMargins(0, 0, 0, 0)
+        self.results.setLayout(columns)
         left = QVBoxLayout()
-        left.setSpacing(8)
+        left.setSpacing(13)
+        result, lay = card()
+        lay.setContentsMargins(20, 17, 20, 17)
+        lay.setSpacing(7)
+        self.context = label("", "caption")
+        self.track = label("", "trackTitle", True)
+        self.car = label("", "muted", True)
+        lay.addWidget(self.context)
+        lay.addWidget(self.track)
+        lay.addWidget(self.car)
+        lay.addSpacing(2)
+        self.time_label = label("Лучший круг заезда", "muted")
+        self.best = label("—", "lapTime")
+        self.delta = label("", "lapDelta")
+        self.delta_caption = label("", "small", True)
+        lay.addWidget(self.time_label)
+        lay.addWidget(self.best)
+        lay.addLayout(row(self.delta, self.delta_caption, None))
+        self.details = label("", "muted", True)
+        lay.addWidget(self.details)
+        self.history_button = button("История гонок", lambda: app.go(6), "quiet")
+        lay.addLayout(row(self.history_button, None))
+        left.addWidget(result)
+
+        self.coach, lay = card("Гоночный инженер")
+        self.loss = label("", "accent", True)
+        self.advice = label("", "muted", True)
+        self.analyse = button("Разобрать участок", self.open_section, "quiet")
+        lay.addWidget(self.loss)
+        lay.addWidget(self.advice)
+        lay.addLayout(row(self.analyse, None))
+        left.addWidget(self.coach)
         left.addStretch()
-        for w in (self.hero_kicker, self.track, self.car, self.mode):
-            left.addWidget(w)
-        left.addStretch()
+        columns.addLayout(left, 5)
+
+        self.chart, lay = card()
+        self.map_title = label("Карта трассы", "h2")
+        self.map_note = label("", "small")
+        lay.addLayout(row(self.map_title, None, self.map_note))
         self.art = CircuitArt()
-        split = row()
-        split.addLayout(left, 4)
-        split.addWidget(self.art, 6)
-        content.addLayout(split)
-        self.body.addWidget(hero)
-        self.metrics = [
-            Metric("Заезды", "Записано локально"),
-            Metric("Круги", "Полностью записаны"),
-            Metric("Лучший круг", "По выбранной трассе"),
-        ]
-        self.body.addLayout(row(*self.metrics))
-        last, lay = card("Последний заезд")
-        self.last = label("История пока пуста.", "muted", True)
-        self.last_meta = label("Здесь появится запись после выезда на трассу.", "small", True)
-        lay.addWidget(self.last)
-        lay.addWidget(self.last_meta)
-        lay.addStretch()
-        lay.addLayout(row(button("Открыть историю", lambda: app.go(6), "quiet"), None))
-        radio, lay = card("Гоночный инженер")
-        self.note = label("Рекомендации появятся после первого полного круга.", "muted", True)
-        lay.addWidget(self.note)
-        lay.addStretch()
-        lay.addLayout(row(button("Открыть отчёт", lambda: app.go(5), "quiet"), None))
-        grid = QGridLayout()
-        grid.addWidget(last, 0, 0)
-        grid.addWidget(radio, 0, 1)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        self.body.addLayout(grid)
+        lay.addWidget(self.art, 1)
+        columns.addWidget(self.chart, 6)
+        self.body.addWidget(self.results)
         self.body.addStretch()
-        self.records = []
-        self.preview_id = None
-        self.recorded_path = []
 
     def refresh(self, sessions):
-        self.records = sessions
-        latest = next((s for s in sessions if s["closed"]), None)
-        key = latest["id"] if latest else None
-        if key != self.preview_id:
-            self.preview_id, self.recorded_path = key, []
-            if latest and latest["mode"] == "live":
+        self.record = next((s for s in sessions if s["mode"] == "live" and s["closed"]), None)
+        record = self.record
+        references = (
+            []
+            if record is None
+            else [
+                s for s in sessions if s["mode"] == "reference" and compatible_reference(record, s)
+            ]
+        )
+        # Changes to an open recording need not reload the same completed session.
+        key = (
+            (record["id"], record["track"], tuple((s["id"], s["track"]) for s in references))
+            if record
+            else None
+        )
+        if key == self.summary_key:
+            return
+        self.summary_key = key
+        self.overview = Overview()
+        if record:
+            sid = record["id"]
+            refs = [s["id"] for s in references]
 
-                def outline(db):
-                    laps = db.laps(key)
-                    complete = [l for l in laps if l["full"]]
-                    lap = (
-                        min(complete, key=lambda l: l["ms"])
-                        if complete
-                        else max(laps, key=lambda l: l["t1"] - l["t0"], default=None)
-                    )
-                    if not lap:
-                        return []
-                    # Read a single lap; the dashboard only needs its outline.
-                    return [
-                        (f.x, f.z)
-                        for i, f in enumerate(db.frames(lid=lap["id"]))
-                        if i % 10 == 0 and f.active
-                    ]
+            def ready(result):
+                if self.summary_key == key:
+                    self.overview = result
+                    self.draw_current()
 
-                def ready(points):
-                    if key == self.preview_id:
-                        self.recorded_path = points
+            self.app.job(lambda db: load_overview(db, sid, refs), ready)
+        self.draw_current()
 
-                self.app.job(outline, ready)
-        if sessions:
-            s = sessions[0]
-            self.last.setText(f"{s['track'] or 'Трасса без названия'}  ·  {car_name(s['car'])}")
-            self.last_meta.setText(f"{stamp(s['started'])}   ·   PS5   ·   Кругов {s['laps']}")
-            notes = self.app.db.notes(s["id"], 1)
-            self.note.setText(
-                notes[0]["text"] if notes else s["report"][:200] or "Инженер собирает данные круга."
-            )
-        else:
-            self.last.setText("История пока пуста.")
-            self.last_meta.setText("Сохранённые заезды появятся здесь.")
-            self.note.setText("Для рекомендаций нужен полный круг.")
+    def draw_current(self):
+        state, diag = self.app.rt.state()
+        trail, _ = self.app.rt.charts()
+        self.render(state, diag, trail)
 
     def render(self, v, d, trail):
-        f = v.frame
-        latest = self.records[0] if self.records else None
-        track = v.track
-        if f and v.mode != "idle":
-            self.hero_kicker.setText("ЗАПИСЬ · ПОВТОР" if v.mode == "replay" else "ТЕЛЕМЕТРИЯ PS5")
-            self.track.setText(v.track or "Трасса без названия")
-            self.car.setText(car_name(f.car))
-            self.mode.setText(f"{v.status}   ·   Круг {f.lap}")
-            xy = [(p[0], p[1]) for p in trail]
-            self.art.set_path(xy, (f.x, f.z))
-        elif v.mode == "live":
-            self.hero_kicker.setText("ПОДКЛЮЧЕНИЕ PS5")
-            self.track.setText(v.track or "Ожидание заезда")
-            self.car.setText(v.status)
-            self.mode.setText("Приём UDP 33740")
-            self.art.set_path([])
-        elif latest:
-            track = latest["track"]
-            self.hero_kicker.setText("ПОСЛЕДНИЙ ЗАЕЗД · PS5")
-            self.track.setText(track or "Трасса без названия")
-            self.car.setText(car_name(latest["car"]))
-            self.mode.setText(
-                stamp(latest["started"]) + "   ·   " + (latest["reason"] or "Идёт запись")
+        recording = v.mode in ("live", "leaderboard")
+        frame = v.frame if recording or v.mode == "replay" else None
+        record = self.record
+        self.record_replay.setEnabled(v.mode == "idle")
+        self.connect.setEnabled(v.mode == "idle")
+        show_result = record is not None or frame is not None
+        self.results.setVisible(show_result)
+        self.connection.setVisible(not show_result or (recording and frame is None))
+        if self.connection.isVisibleTo(self):
+            self.connection_status.setText(v.status if recording else "PS5 отключена")
+        if not show_result:
+            return
+
+        overview = self.overview
+        self.coach.setVisible(frame is None and record["best"] is not None)
+        self.history_button.setVisible(record is not None and frame is None)
+        self.delta.setVisible(False)
+        self.delta_caption.setVisible(False)
+        self.time_label.setVisible(True)
+        self.best.setVisible(True)
+        if frame is not None:
+            self.context.setText(
+                {
+                    "live": "ТЕКУЩИЙ ЗАЕЗД",
+                    "leaderboard": "ЗАПИСЬ ЭТАЛОНА",
+                    "replay": "ВОСПРОИЗВЕДЕНИЕ",
+                }.get(v.mode, "ТЕЛЕМЕТРИЯ")
             )
-            self.art.set_path(self.recorded_path)
+            self.track.setText(v.track or "Трасса без названия")
+            self.car.setText(car_name(frame.car))
+            self.time_label.setText("Лучший круг по телеметрии")
+            self.best.setText(laptime(frame.best_ms))
+            self.details.setText(f"Круг {frame.lap}  ·  {v.status}")
+            self.show_map(
+                [(p[0], p[1]) for p in trail], (frame.x, frame.z), caption="Положение машины"
+            )
+            return
+
+        self.context.setText("ПОСЛЕДНИЙ ЗАЕЗД  ·  " + stamp(record["started"]))
+        self.track.setText(record["track"] or "Трасса без названия")
+        self.car.setText(car_name(record["car"]))
+        self.time_label.setText("Лучший круг заезда")
+        self.best.setText(laptime(record["best"]))
+        self.time_label.setVisible(record["best"] is not None)
+        self.best.setVisible(record["best"] is not None)
+        self.details.setText(
+            lap_count(record["laps"]) if record["laps"] else "Заезд без полного круга"
+        )
+        comparison = overview.comparison
+        external = comparison is not None and comparison.ref.mode == "reference"
+        if external:
+            gap = comparison.laps[1].seconds - comparison.ref.seconds
+            self.delta.setText(f"{gap:+.3f} с")
+            self.delta.setStyleSheet(f"color: {ACCENT if gap > 0 else MINT};")
+            self.delta_caption.setText(f"к эталону {laptime(comparison.ref.seconds * 1000)}")
+            self.delta.show()
+            self.delta_caption.show()
+
+        if overview.section is not None:
+            section = comparison.regions[overview.section]
+            caption = "Участок с наибольшей потерей"
+            own = (
+                "К лучшему кругу эталона"
+                if external
+                else f"Круг {comparison.laps[1].number} к своему лучшему"
+            )
+            self.loss.setText(f"{section.title}  ·  +{overview.loss:.2f} с")
+            self.advice.setText(f"{own}. {overview.advice}")
+            self.loss.show()
+            self.analyse.show()
         else:
-            self.hero_kicker.setText("ТЕЛЕМЕТРИЯ PS5")
-            self.track.setText("Нет записи")
-            self.car.setText("Консоль отключена")
-            self.mode.setText("Карта появится после записи заезда")
-            self.art.set_path([])
-        matching = self.records
-        self.metrics[0].value.setText(str(len(matching)))
-        self.metrics[1].value.setText(str(sum(s["laps"] for s in matching)))
-        current_sid = latest["id"] if v.mode == "idle" and latest else v.sid
-        records = [
-            s
-            for s in matching
-            if s["best"] and (s["track"] == track if track else s["id"] == current_sid)
-        ]
-        self.metrics[2].detail.setText("По выбранной трассе" if track else "В текущем заезде")
-        self.metrics[2].value.setText(laptime(min((s["best"] for s in records), default=None)))
+            caption = (
+                "Линия лучшего круга" if record["best"] is not None else "Записанная траектория"
+            )
+            message = (
+                "На сопоставленных участках нет потерь от 0,05 с."
+                if comparison is not None
+                else "Запишите ещё один полный круг или загрузите эталон, чтобы найти потери по участкам."
+            )
+            self.advice.setText(message)
+            self.loss.hide()
+            self.analyse.hide()
+        self.show_map(overview.path, highlight=overview.highlight, caption=caption)
+
+    def show_map(self, points, marker=None, highlight=None, caption=""):
+        self.chart.setVisible(points is not None and len(points) > 1)
+        self.art.set_path(points, marker, highlight)
+        self.map_note.setText(caption)
+
+    def open_section(self):
+        if self.overview.section is not None:
+            self.app.compare_page.open_section(self.overview.comparison, self.overview.section)
+
+
+def lap_count(count):
+    tail = count % 10
+    noun = (
+        "кругов"
+        if 11 <= count % 100 <= 14
+        else "круг"
+        if tail == 1
+        else "круга"
+        if 2 <= tail <= 4
+        else "кругов"
+    )
+    return f"{count} {noun} в заезде"

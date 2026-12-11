@@ -269,19 +269,12 @@ class Window(QMainWindow):
         ):
             page.refresh(
                 sessions
-                if page in (self.history, self.compare_page)
+                if page in (self.home, self.history, self.compare_page)
                 else [s for s in sessions if s["mode"] == "live"]
             )
 
     def connect_ps5(self):
-        if self.cfg.values["host"]:
-            self.capture("live")
-        else:
-            self.go(8)
-            self.settings.host.setFocus()
-            self.notice(
-                "Введите IP-адрес или оставьте поле пустым и нажмите «Подключить PS5» для автопоиска."
-            )
+        self.capture("live")
 
     def capture(self, mode):
         self.radio.pending.clear()

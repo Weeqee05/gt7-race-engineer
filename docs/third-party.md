@@ -11,6 +11,6 @@
 - [PyInstaller 6.16 и исключение для загрузчика](https://pyinstaller.org/en/v6.16.0/license.html)
 - [NSIS, лицензии компилятора и установщика](https://nsis.sourceforge.io/License)
 
-Шрифты Inter и IBM Plex Mono распространяются по SIL Open Font License. Названия машин взяты из таблицы проекта gt7-datalogger под MIT, версия и происхождение указаны в [описании протокола](protocol.md). Тексты уведомлений находятся в `gt7/assets/NOTICE-*` и в каталоге `Licenses` дистрибутива. [GNU LGPL v3](licenses/LGPL-3.txt) и [GNU GPL v3](licenses/GPL-3.txt).
+Шрифты Golos Text и IBM Plex Mono распространяются по SIL Open Font License. Названия машин взяты из таблицы проекта gt7-datalogger под MIT, версия и происхождение указаны в [описании протокола](protocol.md). Тексты уведомлений находятся в `gt7/assets/NOTICE-*` и в каталоге `Licenses` дистрибутива. [GNU LGPL v3](licenses/LGPL-3.txt) и [GNU GPL v3](licenses/GPL-3.txt).
 
 Названия Gran Turismo, PlayStation, машин и производителей принадлежат их правообладателям. GT7 Race Engineer — независимое приложение сообщества.

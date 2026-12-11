@@ -39,18 +39,22 @@ MUTED = "#97a4af"
 COLORS = [MINT, ACCENT, "#a69bff", "#eaca73", "#70b7fc", "#f08dc2"]
 PANEL = "#171e24"
 STYLE = """
-QWidget {color:#eef2f4;font-family:Inter,"Segoe UI",sans-serif;font-size:13px;}
+QWidget {color:#eef2f4;font-family:"Golos Text","Segoe UI",sans-serif;font-size:13px;}
 QMainWindow, QWidget#shell, QScrollArea, QWidget#page, QStackedWidget {background:#101519;}
 QFrame#rail {background:#13191e;border-right:1px solid #2a3239;}
 QFrame#topbar,QFrame#transport {background:#13191e;border-bottom:1px solid #293138;}
 QFrame#transport {border-top:1px solid #303942;border-bottom:0;}
 QFrame#card {background:#171e24;border:1px solid #2e3840;border-radius:12px;}
 QLabel {background:transparent;}
-QLabel[role="title"] {font-size:30px;font-weight:700;color:#f3f5f5;}
+QLabel[role="title"] {font-size:32px;font-weight:750;color:#f3f5f5;}
 QLabel[role="h2"] {font-size:16px;font-weight:650;}
 QLabel[role="muted"] {color:#a2afb8;}
 QLabel[role="small"] {font-size:11px;color:#99a7b1;}
 QLabel[role="caption"] {font-size:10px;font-weight:650;color:#9faeb9;letter-spacing:1px;}
+QLabel[role="trackTitle"] {font-size:24px;font-weight:700;color:#f3f5f5;}
+QLabel[role="lapTime"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:52px;color:#fff4ea;}
+QLabel[role="lapDelta"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:17px;}
+QFrame#connectionCard {background:#171f25;border:1px solid #2e3840;border-left:3px solid #ff794d;border-radius:12px;}
 QLabel[role="number"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:25px;color:#f0f4f5;}
 QLabel[role="mono"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:12px;}
 QLabel[role="accent"] {color:#ff976f;font-size:12px;font-weight:600;}
@@ -96,10 +100,10 @@ QMessageBox,QDialog,QMenu {background:#192128;}
 
 
 def theme(app):
-    for name in ("Inter.ttf", "PlexMono.ttf"):
+    for name in ("GolosText.ttf", "PlexMono.ttf"):
         QFontDatabase.addApplicationFont(str(ASSETS / name))
     app.setStyle("Fusion")
-    app.setFont(QFont("Inter", 10))
+    app.setFont(QFont("Golos Text", 10))
     app.setStyleSheet(STYLE)
     pg.setConfigOptions(background=PANEL, foreground=MUTED, antialias=True, useOpenGL=False)
 
@@ -363,11 +367,14 @@ class CircuitArt(QWidget):
         super().__init__()
         self.xy = None
         self.marker = None
-        self.setMinimumSize(235, 153)
+        self.highlight = None
+        self.setMinimumSize(235, 220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def set_path(self, xy, marker=None):
-        self.xy, self.marker = xy, marker
+    def set_path(self, xy, marker=None, highlight=None):
+        if self.xy is xy and self.marker == marker and self.highlight is highlight:
+            return
+        self.xy, self.marker, self.highlight = xy, marker, highlight
         self.update()
 
     def paintEvent(self, event):
@@ -420,10 +427,21 @@ class CircuitArt(QWidget):
                 )
             )
             p.drawPolyline(path)
-        p.setPen(QPen(QColor(ACCENT), 3.5))
-        p.drawPolyline(QPolygonF(points[: max(2, len(points) // 6)]))
+        if self.highlight is not None and len(self.highlight) > 1:
+            section = QPolygonF([screen(point) for point in self.highlight])
+            for color, width in (("#482c23", 9), (ACCENT, 4)):
+                p.setPen(
+                    QPen(
+                        QColor(color),
+                        width,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
+                    )
+                )
+                p.drawPolyline(section)
         p.setPen(QPen(QColor("#12191b"), 2))
-        p.setBrush(QColor(ACCENT))
+        p.setBrush(QColor(MINT if self.marker is not None else "#d3dfd5"))
         p.drawEllipse(screen(self.marker) if self.marker is not None else points[0], 4.5, 4.5)
         p.setPen(QColor("#a4bab7"))
         p.setFont(QFont("IBM Plex Mono", 8))

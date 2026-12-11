@@ -5,6 +5,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QComboBox, QListWidget, QListWidgetItem
 
 from .analysis import CHANNELS, SECTORS, compare, laptime, load_trace
+from .overview import recommendation
 from .settings import car_name
 from .widgets import (
     ACCENT,
@@ -33,6 +34,7 @@ class ComparePage(Page):
         self.comp = None
         self.ids = []
         self.token = 0
+        self.focused_section = None
         controls, lay = card()
         self.session = QComboBox()
         self.session.currentIndexChanged.connect(self.pick_session)
@@ -59,7 +61,7 @@ class ComparePage(Page):
         detail, lay = card("Сопоставимые участки")
         self.sector = QComboBox()
         self.sector.addItems([f"Участок {i + 1}" for i in range(SECTORS)])
-        self.sector.currentIndexChanged.connect(self.draw_detail)
+        self.sector.currentIndexChanged.connect(self.select_section)
         self.best = label("Потенциальный круг —", "accent")
         lay.addLayout(row(self.sector, self.best, None, button("На карту", self.open_map, "quiet")))
         self.details = table(
@@ -98,6 +100,7 @@ class ComparePage(Page):
     def clear_result(self):
         self.token += 1
         self.comp = None
+        self.focused_section = None
         self.graph.clear()
         self.details.setRowCount(0)
         self.best.setText("Потенциальный круг —")
@@ -165,21 +168,55 @@ class ComparePage(Page):
         def ready(result):
             if token != self.token:
                 return
-            self.comp = result
-            with_signals = self.sector.blockSignals(True)
-            self.sector.clear()
-            self.sector.addItems([section.title for section in result.regions])
-            self.sector.blockSignals(with_signals)
-            self.state.setText(
-                f"Эталон · {result.ref.label.lower()}   /   {result.ref.distance[-1]:.0f} м"
-            )
-            self.draw()
-            self.draw_detail()
-            self.app.map_page.set_comparison(result)
+            self.show_comparison(result)
 
         self.app.job(
             compute, ready, lambda msg: self.state.setText(msg) if token == self.token else None
         )
+
+    def show_comparison(self, result, sector=None):
+        self.comp = result
+        self.focused_section = sector
+        with_signals = self.sector.blockSignals(True)
+        self.sector.clear()
+        self.sector.addItems([section.title for section in result.regions])
+        self.sector.setCurrentIndex(sector if sector is not None else 0)
+        self.sector.blockSignals(with_signals)
+        self.state.setText(
+            f"Эталон · {result.ref.label.lower()}   /   {result.ref.distance[-1]:.0f} м"
+        )
+        self.draw()
+        self.draw_detail()
+        self.app.map_page.set_comparison(result)
+
+    def open_section(self, result, sector):
+        ids = list(dict.fromkeys(lap.session for lap in result.laps))
+        self.clear_result()
+        blocked = self.session.blockSignals(True)
+        self.session.setCurrentIndex(self.session.findData(ids[0]) if len(ids) == 1 else 0)
+        self.session.blockSignals(blocked)
+        self.set_sessions(ids)
+        selected = {(lap.session, lap.lid) for lap in result.laps}
+        for index in range(self.pick.count()):
+            item = self.pick.item(index)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            if key:
+                item.setCheckState(
+                    Qt.CheckState.Checked if key in selected else Qt.CheckState.Unchecked
+                )
+        self.channel.setCurrentIndex(self.channel.findData("delta"))
+        self.app.go(2)
+        self.show_comparison(result, sector)
+
+    def select_section(self, index):
+        self.focused_section = index
+        self.draw_detail()
+        self.zoom_section()
+
+    def zoom_section(self):
+        if self.comp is not None and self.focused_section is not None and self.focused_section >= 0:
+            region = self.comp.regions[self.focused_section]
+            self.graph.setXRange(region.start, region.end, padding=0.07)
 
     def draw(self):
         self.graph.clear()
@@ -196,6 +233,7 @@ class ComparePage(Page):
                 name=l.label,
             )
         self.graph.enableAutoRange()
+        self.zoom_section()
 
     def draw_detail(self):
         self.details.setRowCount(0)
@@ -221,11 +259,13 @@ class ComparePage(Page):
                 ],
             )
         self.best.setText("Потенциальный круг  " + laptime(self.comp.potential * 1000))
-        self.tip.setText(
-            " ".join(self.comp.advice(1))
-            if len(self.comp.laps) > 1
-            else "Добавьте ещё один круг для оценки потерь."
-        )
+        if len(self.comp.laps) > 1:
+            gap = self.comp.sector_metrics(1, k)["time"] - self.comp.sector_metrics(0, k)["time"]
+            title = self.comp.regions[k].title
+            detail = recommendation(self.comp, k) if gap >= 0.05 else ""
+            self.tip.setText(f"{title} · {gap:+.2f} с к эталону. {detail}".strip())
+        else:
+            self.tip.setText("Добавьте ещё один круг для оценки потерь.")
 
     def open_map(self):
         self.app.go(3)
