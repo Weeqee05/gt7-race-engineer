@@ -1,0 +1,46 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Prepare installer compiler
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test, freeze, exercise the EXE and build the installer
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -Installer -Python (Get-Command python).Source
+      - name: Exercise the installed program
+        shell: pwsh
+        run: |
+          $setup = Start-Process -Wait -PassThru dist\GT7RaceEngineer-Setup-x64.exe -ArgumentList '/S'
+          if ($setup.ExitCode -ne 0) { throw 'Installation failed' }
+          $program = Join-Path $env:LOCALAPPDATA 'Programs\GT7 Race Engineer\GT7RaceEngineer.exe'
+          $check = Start-Process -Wait -PassThru $program -ArgumentList '--self-test'
+          if ($check.ExitCode -ne 0) { throw 'Installed EXE failed its functional test' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GT7-Race-Engineer-Windows-x64
+          path: |
+            dist/GT7RaceEngineer-Windows-x64.zip
+            dist/GT7RaceEngineer-Setup-x64.exe
+          if-no-files-found: error

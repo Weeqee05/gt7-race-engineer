@@ -1,0 +1,243 @@
+"""SQLite archive. Each writer/reader owns its connection on its own thread."""
+
+import base64
+import csv
+import json
+import os
+import sqlite3
+import struct
+import tempfile
+import zlib
+from contextlib import closing
+from dataclasses import fields
+from pathlib import Path
+
+import numpy as np
+
+from .protocol import Frame, parse
+
+SCHEMA = """
+CREATE TABLE sessions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, started REAL NOT NULL, mode TEXT NOT NULL,
+ track TEXT NOT NULL, car INTEGER NOT NULL, duration REAL DEFAULT 0,
+ closed INTEGER DEFAULT 0, reason TEXT DEFAULT '', report TEXT DEFAULT ''
+);
+CREATE TABLE laps (
+ id INTEGER PRIMARY KEY, sid INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+ number INTEGER NOT NULL, t0 REAL NOT NULL, t1 REAL NOT NULL, ms INTEGER,
+ full INTEGER DEFAULT 0, fuel REAL, note TEXT DEFAULT 'Идёт запись'
+);
+CREATE INDEX session_laps ON laps(sid, number);
+CREATE TABLE blocks (
+ id INTEGER PRIMARY KEY, sid INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+ lid INTEGER NOT NULL REFERENCES laps ON DELETE CASCADE,
+ first REAL NOT NULL, last REAL NOT NULL, count INTEGER NOT NULL,
+ width INTEGER NOT NULL, data BLOB NOT NULL
+);
+CREATE INDEX timeline ON blocks(sid, last);
+CREATE INDEX lap_blocks ON blocks(lid);
+CREATE TABLE notes (
+ id INTEGER PRIMARY KEY, sid INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+ t REAL NOT NULL, category TEXT NOT NULL, text TEXT NOT NULL
+);
+PRAGMA user_version=1;
+"""
+
+SUMMARY = """
+ SELECT s.*, COUNT(CASE WHEN l.full=1 THEN 1 END) AS laps,
+ MIN(CASE WHEN l.full=1 THEN l.ms END) AS best,
+ AVG(CASE WHEN l.full=1 THEN l.ms END) AS average,
+ AVG(CASE WHEN l.full=1 THEN l.fuel END) AS burn
+ FROM sessions s LEFT JOIN laps l ON l.sid=s.id
+"""
+
+
+class Archive:
+    def __init__(self, folder):
+        self.path = Path(folder) / "telemetry.sqlite3"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            self.db.executescript(SCHEMA)
+        elif version != 1:
+            self.db.close()
+            raise ValueError("Эта база создана другой версией приложения")
+
+    def close(self):
+        self.db.close()
+
+    def recover(self):
+        with self.db:
+            self.db.execute("""UPDATE laps SET note='Запись прервана', t1=COALESCE(
+                (SELECT MAX(last) FROM blocks WHERE lid=laps.id),t0)
+                WHERE note='Идёт запись' AND sid IN (SELECT id FROM sessions WHERE closed=0)""")
+            self.db.execute("""UPDATE sessions SET closed=1, reason='Восстановлено после прерывания',
+                duration=COALESCE((SELECT MAX(last) FROM blocks WHERE sid=sessions.id),0)
+                WHERE closed=0""")
+
+    def begin(self, mode, track, car, wall):
+        with self.db:
+            return self.db.execute(
+                "INSERT INTO sessions(started,mode,track,car) VALUES(?,?,?,?)",
+                (wall, mode, track, car),
+            ).lastrowid
+
+    def start_lap(self, sid, number, t):
+        with self.db:
+            return self.db.execute(
+                "INSERT INTO laps(sid,number,t0,t1) VALUES(?,?,?,?)", (sid, number, t, t)
+            ).lastrowid
+
+    def append(self, sid, lid, frames):
+        if not frames:
+            return
+        width = 8 + len(frames[0].raw)
+        raw = b"".join(struct.pack("<d", f.t) + f.raw for f in frames)
+        # Byte shuffle puts neighbouring samples of each channel together for deflate.
+        packed = zlib.compress(
+            np.frombuffer(raw, np.uint8).reshape(len(frames), width).T.tobytes(), 3
+        )
+        with self.db:
+            self.db.execute(
+                "INSERT INTO blocks(sid,lid,first,last,count,width,data) VALUES(?,?,?,?,?,?,?)",
+                (sid, lid, frames[0].t, frames[-1].t, len(frames), width, packed),
+            )
+            self.db.execute("UPDATE sessions SET duration=? WHERE id=?", (frames[-1].t, sid))
+
+    def end_lap(self, lid, t, ms, full, fuel, note):
+        with self.db:
+            self.db.execute(
+                "UPDATE laps SET t1=?,ms=?,full=?,fuel=?,note=? WHERE id=?",
+                (t, ms, int(full), fuel, note, lid),
+            )
+
+    def end(self, sid, duration, reason):
+        with self.db:
+            self.db.execute(
+                "UPDATE sessions SET closed=1,duration=?,reason=? WHERE id=?",
+                (duration, reason, sid),
+            )
+
+    def set_report(self, sid, report):
+        with self.db:
+            self.db.execute("UPDATE sessions SET report=? WHERE id=?", (report, sid))
+
+    def note(self, sid, t, category, msg):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO notes(sid,t,category,text) VALUES(?,?,?,?)", (sid, t, category, msg)
+            )
+
+    def notes(self, sid, limit=150):
+        return self.db.execute(
+            "SELECT * FROM notes WHERE sid=? ORDER BY id DESC LIMIT ?", (sid, limit)
+        ).fetchall()
+
+    def sessions(self):
+        return self.db.execute(SUMMARY + " GROUP BY s.id ORDER BY s.id DESC").fetchall()
+
+    def session(self, sid):
+        return self.db.execute(SUMMARY + " WHERE s.id=? GROUP BY s.id", (sid,)).fetchone()
+
+    def laps(self, sid):
+        return self.db.execute("SELECT * FROM laps WHERE sid=? ORDER BY id", (sid,)).fetchall()
+
+    def frames(self, *, sid=None, lid=None, after=0.0, until=None):
+        if (lid is None) == (sid is None):
+            raise ValueError("Укажите одну сессию или один круг")
+        key, value = ("lid", lid) if lid is not None else ("sid", sid)
+        query = f"SELECT * FROM blocks WHERE {key}=? AND last>=?"
+        args = [value, after]
+        if until is not None:
+            query += " AND first<=?"
+            args.append(until)
+        with closing(self.db.execute(query + " ORDER BY id", args)) as rows:
+            for row in rows:
+                block = np.frombuffer(zlib.decompress(row["data"]), np.uint8)
+                block = block.reshape(row["width"], row["count"]).T.copy()
+                for record in block:
+                    raw = record.tobytes()
+                    (t,) = struct.unpack_from("<d", raw)
+                    if t >= after and (until is None or t <= until):
+                        yield parse(raw[8:], t)
+
+    def delete(self, sid):
+        with self.db:
+            cur = self.db.execute("DELETE FROM sessions WHERE closed=1 AND id=?", (sid,))
+            if cur.rowcount != 1:
+                raise ValueError("Сначала завершите запись сессии")
+
+    def rename_track(self, sid, name):
+        with self.db:
+            self.db.execute("UPDATE sessions SET track=? WHERE id=?", (name.strip(), sid))
+
+    def backup(self, dest):
+        path = Path(dest)
+        if path.resolve() == self.path.resolve():
+            raise ValueError("Выберите другой файл для копии")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            name = tmp.name
+        try:
+            with closing(sqlite3.connect(name)) as out:
+                self.db.backup(out, pages=256)
+                if out.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError("Проверка резервной копии не пройдена")
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def export(self, sid, path):
+        session = self.session(sid)
+        if not session:
+            raise ValueError("Сессия не найдена")
+        names = [f.name for f in fields(Frame) if f.name != "raw"]
+        path = Path(path)
+        if path.resolve() == self.path.resolve():
+            raise ValueError("Выберите отдельный файл для экспорта")
+        output = tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            delete=False,
+            newline="",
+            encoding="utf-8-sig" if path.suffix.lower() == ".csv" else "utf-8",
+        )
+        try:
+            with output:
+                if path.suffix.lower() == ".csv":
+                    writer = csv.writer(output)
+                    corners = ("fl", "fr", "rl", "rr")
+                    scales = {"tyres": "temp_c", "wheels": "omega_rad_s", "suspension": "susp_mm"}
+                    headers = []
+                    for name in names:
+                        headers.extend(
+                            [f"{scales[name]}_{corner}" for corner in corners]
+                            if name in scales
+                            else [name]
+                        )
+                    writer.writerow(["session", "mode", "track", *headers, "format"])
+                    for f in self.frames(sid=sid):
+                        row = [sid, session["mode"], session["track"]]
+                        for name in names:
+                            value = getattr(f, name)
+                            row.extend(value if name in scales else [value])
+                        writer.writerow([*row, f.fmt])
+                else:
+                    meta = {
+                        "version": 1,
+                        "session": dict(session),
+                        "laps": [dict(l) for l in self.laps(sid)],
+                        "notes": [dict(n) for n in self.notes(sid, -1)],
+                    }
+                    output.write(json.dumps(meta, ensure_ascii=False)[:-1] + ', "frames":[')
+                    for i, f in enumerate(self.frames(sid=sid)):
+                        record = {k: getattr(f, k) for k in names}
+                        record["packet_base64"] = base64.b64encode(f.raw).decode("ascii")
+                        output.write(("," if i else "") + json.dumps(record, ensure_ascii=False))
+                    output.write("]}")
+            os.replace(output.name, path)
+        finally:
+            Path(output.name).unlink(missing_ok=True)
