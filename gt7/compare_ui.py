@@ -22,7 +22,7 @@ from .widgets import (
 
 
 def session_title(s):
-    mode = "Демо" if s["mode"] == "demo" else "PS5"
+    mode = s["reason"] if s["mode"] == "reference" else "PS5"
     return f"№ {s['id']}  ·  {mode}  ·  {s['track'] or 'Без названия'}  ·  {car_name(s['car'])}"
 
 
@@ -123,12 +123,16 @@ class ComparePage(Page):
             full = [l for l in self.app.db.laps(sid) if l["full"]]
             for l in full:
                 key = (sid, l["id"])
-                source = "Демо" if s["mode"] == "demo" else "PS5"
+                source = "Эталон" if s["mode"] == "reference" else "PS5"
                 text = f"{source}  ·  Заезд {sid}  ·  Круг {l['number']}     {laptime(l['ms'])}"
                 item = QListWidgetItem(text)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setData(Qt.ItemDataRole.UserRole, key)
-                default = l in full[-2:]
+                default = (
+                    l["id"] == min(full, key=lambda lap: lap["ms"])["id"]
+                    if s["mode"] == "reference"
+                    else l in full[-2:]
+                )
                 selected = key in checked if preserve and same else default
                 item.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
                 self.pick.addItem(item)

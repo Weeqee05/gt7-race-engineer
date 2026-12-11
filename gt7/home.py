@@ -3,7 +3,6 @@ import time
 from PySide6.QtWidgets import QGridLayout
 
 from .analysis import laptime
-from .demo import DEMO_NAME, TRACK, circuit
 from .settings import car_name
 from .widgets import CircuitArt, Metric, Page, button, card, label, row
 
@@ -16,14 +15,13 @@ class Home(Page):
     def __init__(self, app):
         super().__init__("Обзор заезда")
         self.app = app
-        self.head.addWidget(button("Демо-заезд", lambda: app.capture("demo")))
         self.head.addWidget(button("Подключить PS5", app.connect_ps5, "primary"))
-        self.body.addWidget(label("Выберите консоль для записи или запустите демо-заезд.", "muted"))
+        self.body.addWidget(label("Подключите PS5, чтобы записать круги на трассе.", "muted"))
         hero, content = card()
-        self.hero_kicker = label("ДЕМОНСТРАЦИОННАЯ ТРАССА", "accent")
-        self.track = label(TRACK, "title", True)
-        self.car = label(DEMO_NAME, "muted", True)
-        self.mode = label("Предпросмотр · запись выключена", "small", True)
+        self.hero_kicker = label("ТЕЛЕМЕТРИЯ PS5", "accent")
+        self.track = label("Нет записи", "title", True)
+        self.car = label("Консоль отключена", "muted", True)
+        self.mode = label("Карта появится после записи заезда", "small", True)
         from PySide6.QtWidgets import QVBoxLayout
 
         left = QVBoxLayout()
@@ -33,7 +31,6 @@ class Home(Page):
             left.addWidget(w)
         left.addStretch()
         self.art = CircuitArt()
-        self.art.set_path(circuit()[1])
         split = row()
         split.addLayout(left, 4)
         split.addWidget(self.art, 6)
@@ -101,9 +98,7 @@ class Home(Page):
         if sessions:
             s = sessions[0]
             self.last.setText(f"{s['track'] or 'Трасса без названия'}  ·  {car_name(s['car'])}")
-            self.last_meta.setText(
-                f"{stamp(s['started'])}   ·   {'Демо' if s['mode'] == 'demo' else 'PS5'}   ·   Кругов {s['laps']}"
-            )
+            self.last_meta.setText(f"{stamp(s['started'])}   ·   PS5   ·   Кругов {s['laps']}")
             notes = self.app.db.notes(s["id"], 1)
             self.note.setText(
                 notes[0]["text"] if notes else s["report"][:200] or "Инженер собирает данные круга."
@@ -116,19 +111,13 @@ class Home(Page):
     def render(self, v, d, trail):
         f = v.frame
         latest = self.records[0] if self.records else None
-        track, mode = v.track, "demo" if v.demo else "live"
+        track = v.track
         if f and v.mode != "idle":
-            self.hero_kicker.setText(
-                "ДЕМО · СИМУЛЯЦИЯ"
-                if v.demo
-                else "ЗАПИСЬ · ПОВТОР"
-                if v.mode == "replay"
-                else "ТЕЛЕМЕТРИЯ PS5"
-            )
+            self.hero_kicker.setText("ЗАПИСЬ · ПОВТОР" if v.mode == "replay" else "ТЕЛЕМЕТРИЯ PS5")
             self.track.setText(v.track or "Трасса без названия")
             self.car.setText(car_name(f.car))
             self.mode.setText(f"{v.status}   ·   Круг {f.lap}")
-            xy = circuit()[1] if v.demo else [(p[0], p[1]) for p in trail]
+            xy = [(p[0], p[1]) for p in trail]
             self.art.set_path(xy, (f.x, f.z))
         elif v.mode == "live":
             self.hero_kicker.setText("ПОДКЛЮЧЕНИЕ PS5")
@@ -137,25 +126,23 @@ class Home(Page):
             self.mode.setText("Приём UDP 33740")
             self.art.set_path([])
         elif latest:
-            mode, track = latest["mode"], latest["track"]
-            self.hero_kicker.setText("ПОСЛЕДНИЙ ЗАЕЗД · " + ("ДЕМО" if mode == "demo" else "PS5"))
+            track = latest["track"]
+            self.hero_kicker.setText("ПОСЛЕДНИЙ ЗАЕЗД · PS5")
             self.track.setText(track or "Трасса без названия")
             self.car.setText(car_name(latest["car"]))
             self.mode.setText(
                 stamp(latest["started"]) + "   ·   " + (latest["reason"] or "Идёт запись")
             )
-            self.art.set_path(circuit()[1] if mode == "demo" else self.recorded_path)
+            self.art.set_path(self.recorded_path)
         else:
-            self.hero_kicker.setText("ДЕМОНСТРАЦИОННАЯ ТРАССА")
-            self.track.setText(TRACK)
-            self.car.setText(DEMO_NAME)
-            self.mode.setText("Предпросмотр · запись выключена")
-            self.art.set_path(circuit()[1])
-        matching = [s for s in self.records if s["mode"] == mode]
+            self.hero_kicker.setText("ТЕЛЕМЕТРИЯ PS5")
+            self.track.setText("Нет записи")
+            self.car.setText("Консоль отключена")
+            self.mode.setText("Карта появится после записи заезда")
+            self.art.set_path([])
+        matching = self.records
         self.metrics[0].value.setText(str(len(matching)))
         self.metrics[1].value.setText(str(sum(s["laps"] for s in matching)))
-        self.metrics[0].detail.setText("Демо-заезды" if mode == "demo" else "Заезды на PS5")
-        self.metrics[1].detail.setText("Демо-круги" if mode == "demo" else "Полные круги PS5")
         current_sid = latest["id"] if v.mode == "idle" and latest else v.sid
         records = [
             s

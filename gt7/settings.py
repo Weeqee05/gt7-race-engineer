@@ -5,8 +5,6 @@ from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
-from .demo import DEMO_CAR, DEMO_NAME
-
 ASSETS = Path(__file__).resolve().parent / "assets"
 CATEGORIES = {
     "pace": "Результат круга",
@@ -29,7 +27,6 @@ DEFAULT = dict(
     tyre_limit=0,
     model="",
     scale=100,
-    demo_rate=4,
     monitor=0,
 )
 
@@ -85,6 +82,4 @@ def catalog():
 
 
 def car_name(number):
-    if number == DEMO_CAR:
-        return DEMO_NAME
     return catalog().get(str(number), f"Автомобиль № {number}")

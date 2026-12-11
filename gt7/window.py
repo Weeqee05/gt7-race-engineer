@@ -255,7 +255,7 @@ class Window(QMainWindow):
             callback(result)
 
     def refresh(self):
-        sessions = self.db.sessions()
+        sessions = [s for s in self.db.sessions() if s["mode"] in ("live", "reference")]
         self.session_cache = {s["id"]: s for s in sessions}
         for page in (
             self.home,
@@ -265,7 +265,11 @@ class Window(QMainWindow):
             self.strategy,
             self.engineer,
         ):
-            page.refresh(sessions)
+            page.refresh(
+                sessions
+                if page in (self.history, self.compare_page)
+                else [s for s in sessions if s["mode"] == "live"]
+            )
 
     def connect_ps5(self):
         if self.cfg.values["host"]:
@@ -332,33 +336,22 @@ class Window(QMainWindow):
                 self.map_page.render(trail, v.frame)
         self.clock.setText(strftime("%H:%M"))
         replay = v.mode == "replay"
-        demo = v.mode == "demo" or (replay and v.demo)
-        showing_demo = demo or (page in (1, 3) and v.demo and v.frame is not None)
         self.badge.setText(
             "●   "
             + (
-                "Демо · запись"
-                if showing_demo and v.mode != "demo"
-                else "Демо · симуляция"
-                if demo
-                else "Повтор записи"
+                "Повтор записи"
                 if replay
                 else (d.host or "Ожидание PS5")
                 if v.mode == "live"
                 else "Консоль отключена"
             )
         )
-        self.badge.setStyleSheet(
-            f"color:{ACCENT if demo else MINT if v.mode == 'live' and d.host else MUTED}"
-        )
+        self.badge.setStyleSheet(f"color:{MINT if v.mode == 'live' and d.host else MUTED}")
         self.transport.setVisible(v.mode != "idle")
+        source = self.session_cache.get(v.sid)
         self.source_title.setText(
-            "ДЕМО · ПОВТОР"
-            if replay and v.demo
-            else "ПОВТОР"
+            ("ЭТАЛОН · ПОВТОР" if source and source["mode"] == "reference" else "ПОВТОР")
             if replay
-            else "ДЕМО · СИМУЛЯЦИЯ"
-            if demo
             else "PS5 · LIVE"
         )
         self.stream_text.setVisible(not replay)
@@ -377,9 +370,9 @@ class Window(QMainWindow):
                 break
             if category == "error":
                 self.notice(msg)
-            elif v.mode in ("live", "demo"):
+            elif v.mode == "live":
                 self.radio.submit(category, msg)
-        if v.mode in ("live", "demo"):
+        if v.mode == "live":
             self.radio.tick()
         else:
             self.radio.pending.clear()

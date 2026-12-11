@@ -76,10 +76,6 @@ class SettingsPage(Page):
         self.dir.setReadOnly(True)
         self.model = QLineEdit(opt["model"])
         self.model.setPlaceholderText("Имя локальной модели Ollama · необязательно")
-        self.demo = QComboBox()
-        for n in (1, 2, 4, 8, 16):
-            self.demo.addItem(f"×{n}", n)
-        self.demo.setCurrentIndex(max(0, self.demo.findData(opt["demo_rate"])))
         self.scale = spin(75, 200, opt["scale"], " %")
         self.screen = QComboBox()
         for i, s in enumerate(QApplication.screens()):
@@ -89,7 +85,6 @@ class SettingsPage(Page):
         self.screen.setCurrentIndex(min(opt["monitor"], self.screen.count() - 1))
         fields = QFormLayout()
         fields.addRow("Папка телеметрии", row(self.dir, button("Выбрать…", self.directory)))
-        fields.addRow("Скорость демонстрации", self.demo)
         fields.addRow("Модель Ollama", self.model)
         fields.addRow("Масштаб интерфейса", self.scale)
         fields.addRow(
@@ -146,7 +141,6 @@ class SettingsPage(Page):
             data_dir=self.dir.text(),
             scale=self.scale.value(),
             model=self.model.text().strip(),
-            demo_rate=self.demo.currentData(),
             monitor=self.screen.currentIndex(),
             tyre_limit=self.tyre.value(),
         )

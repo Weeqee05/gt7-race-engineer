@@ -43,12 +43,13 @@ class History(Page):
         super().__init__("История гонок")
         self.app = app
         self.records = []
+        self.head.addWidget(button("Импорт эталона", self.import_reference, "primary"))
         self.head.addWidget(button("Копия базы", self.backup, "quiet"))
         self.find = QLineEdit()
         self.find.setPlaceholderText("Поиск по трассе, автомобилю, дате или номеру…")
         self.find.setClearButtonEnabled(True)
         self.mode = QComboBox()
-        self.mode.addItems(["Все режимы", "Только PS5", "Только демо"])
+        self.mode.addItems(["Все записи", "Мои заезды", "Эталоны"])
         self.body.addLayout(row(self.find, self.mode))
         self.rows = table(
             [
@@ -108,14 +109,14 @@ class History(Page):
         self.rows.setSortingEnabled(False)
         self.rows.setRowCount(0)
         query = self.find.text().strip().casefold()
-        mode = (None, "live", "demo")[self.mode.currentIndex()]
+        mode = (None, "live", "reference")[self.mode.currentIndex()]
         for s in self.records:
             if mode and s["mode"] != mode:
                 continue
             vals = [
                 s["id"],
                 stamp(s["started"]),
-                "Демо" if s["mode"] == "demo" else "PS5",
+                s["reason"] if s["mode"] == "reference" else "PS5",
                 s["track"] or "Без названия",
                 car_name(s["car"]),
                 s["laps"],
@@ -158,7 +159,7 @@ class History(Page):
                 if self.rows.rowCount()
                 else "Нет заездов по этому фильтру."
                 if self.records
-                else "Здесь будут сохранённые заезды PS5 и демонстрации."
+                else "Здесь будут ваши заезды PS5 и импортированные эталоны."
             )
 
     def one(self):
@@ -193,6 +194,29 @@ class History(Page):
             self.app.go(5)
             combo = self.app.engineer.session
             combo.setCurrentIndex(combo.findData(s["id"]))
+
+    def import_reference(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт эталона", "", "Телеметрия (*.json)")
+        if not path:
+            return
+        driver, ok = QInputDialog.getText(self, "Импорт эталона", "Имя гонщика (необязательно)")
+        if ok:
+            self.load_reference(path, driver)
+
+    def load_reference(self, path, driver):
+        def imported(sid):
+            self.mode.setCurrentIndex(0)
+            self.find.clear()
+            self.app.refresh()
+            for row_index in range(self.rows.rowCount()):
+                if self.rows.item(row_index, 0).data(Qt.ItemDataRole.UserRole) == sid:
+                    self.rows.selectRow(row_index)
+                    self.rows.scrollToItem(self.rows.item(row_index, 0))
+                    break
+            self.app.notice("Эталон загружен. Выделите его и свой заезд с Ctrl для сравнения.")
+
+        self.app.notice("Чтение файла телеметрии…")
+        self.app.job(lambda db: db.import_reference(path, driver), imported)
 
     def backup(self):
         file, _ = QFileDialog.getSaveFileName(
@@ -336,9 +360,6 @@ class CoachPage(Page):
 class Stats(Page):
     def __init__(self):
         super().__init__("Статистика")
-        self.mode = QComboBox()
-        self.mode.addItems(["Заезды PS5", "Демонстрационные заезды"])
-        self.head.addWidget(self.mode)
         self.races = Metric("Заезды", "Все записи режима")
         self.laps = Metric("Круги", "Полностью записаны")
         self.driven = Metric("Время", "Сумма длительностей")
@@ -355,7 +376,6 @@ class Stats(Page):
         self.body.addWidget(box)
         self.records = []
         self.by_group = {}
-        self.mode.currentIndexChanged.connect(self.draw)
         self.groups.itemSelectionChanged.connect(self.chart_group)
 
     def refresh(self, records):
@@ -363,8 +383,7 @@ class Stats(Page):
         self.draw()
 
     def draw(self):
-        mode = "demo" if self.mode.currentIndex() else "live"
-        selected = [s for s in self.records if s["mode"] == mode]
+        selected = self.records
         self.races.value.setText(str(len(selected)))
         self.laps.value.setText(str(sum(s["laps"] for s in selected)))
         self.driven.value.setText(duration(sum(s["duration"] for s in selected)))

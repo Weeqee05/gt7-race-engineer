@@ -7,7 +7,6 @@ from logging.handlers import RotatingFileHandler
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="GT7 Race Engineer")
-    parser.add_argument("--demo", action="store_true", help="Запустить демонстрационный заезд")
     parser.add_argument("--self-test", action="store_true", help="Проверить установленную сборку")
     args = parser.parse_args(argv)
     import tempfile
@@ -65,8 +64,6 @@ def main(argv=None):
                 window.close()
             code = 0
         else:
-            if args.demo:
-                window.capture("demo")
             code = app.exec()
         handler.close()
         logger.removeHandler(handler)

@@ -1,11 +1,14 @@
 """End-to-end functional smoke test also run against the packaged Windows executable."""
 
+import json
 import math
 from pathlib import Path
+from struct import pack_into
 from time import monotonic, sleep
 
 from .demo import RATE, TRACK, Demo
 from .engineer import Engineer
+from .protocol import parse
 from .recording import Recorder
 
 
@@ -24,25 +27,43 @@ def exercise(qapp, w):
         raise RuntimeError("Истекло время проверки интерфейса")
 
     require(not w.db.sessions(), "Для самопроверки нужна временная база")
-    w.home.head.itemAt(w.home.head.count() - 2).widget().click()
-    wait(lambda: w.rt.state()[0].frame is not None)
-    w.stop_btn.click()
-    require(w.db.sessions()[0]["closed"], "Остановка не сохранила демо-заезд")
     demo = Demo(3)
     coach = Engineer(w.db, lambda *_: None)
-    rec = Recorder(w.db, "demo", TRACK, coach.complete_lap, coach.finish)
+    rec = Recorder(w.db, "live", TRACK, coach.complete_lap, coach.finish)
     for tick in range(0, math.ceil(demo.duration * RATE) + 6, 6):
-        rec.feed(demo.frame(tick))
+        frame = demo.frame(tick)
+        packet = bytearray(frame.raw)
+        pack_into("<i", packet, 0x124, 24)
+        rec.feed(parse(bytes(packet), frame.t))
     rec.finish()
     s = w.db.session(rec.last_sid)
     require(s["laps"] == 3 and bool(s["report"]), "Отчёт по трём кругам не записан")
     w.refresh()
     w.go(6)
     w.history.find.setText(TRACK)
-    w.history.rows.selectRow(0)
+    path = Path(w.folder) / "reference.json"
+    w.db.export(s["id"], path)
+    malformed = Path(w.folder) / "malformed.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["frames"][-1]["packet_base64"] = "invalid"
+    malformed.write_text(json.dumps(payload), encoding="utf-8")
+    try:
+        w.db.import_reference(malformed)
+    except ValueError:
+        require(len(w.db.sessions()) == 1, "Ошибочный импорт оставил неполную запись")
+    else:
+        raise RuntimeError("Некорректный кадр был принят")
+    w.history.load_reference(path, "Тестовый гонщик")
+    wait(
+        lambda: w.history.rows.rowCount() == 2 and w.history.ids() and w.history.ids()[0] != s["id"]
+    )
+    for row_index in range(w.history.rows.rowCount()):
+        for col in range(w.history.rows.columnCount()):
+            w.history.rows.item(row_index, col).setSelected(True)
     w.history.compare()
     wait(lambda: w.compare_page.comp is not None)
-    require(w.compare_page.details.rowCount() == 2, "Сравнение кругов не загружено")
+    require(w.compare_page.details.rowCount() == 3, "Сравнение кругов не загружено")
+    require(w.compare_page.comp.ref.mode == "reference", "Импортированный круг не стал эталоном")
     w.compare_page.open_map()
     w.map_page.channel.setCurrentIndex(2)
     w.map_page.sector.setCurrentIndex(2)

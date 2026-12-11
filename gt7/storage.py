@@ -3,12 +3,13 @@
 import base64
 import csv
 import json
+import math
 import os
 import sqlite3
 import struct
 import tempfile
 import zlib
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import fields
 from pathlib import Path
 
@@ -54,6 +55,7 @@ SUMMARY = """
 
 class Archive:
     def __init__(self, folder):
+        self._batch = False
         self.path = Path(folder) / "telemetry.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=10)
@@ -80,14 +82,14 @@ class Archive:
                 WHERE closed=0""")
 
     def begin(self, mode, track, car, wall):
-        with self.db:
+        with nullcontext() if self._batch else self.db:
             return self.db.execute(
                 "INSERT INTO sessions(started,mode,track,car) VALUES(?,?,?,?)",
                 (wall, mode, track, car),
             ).lastrowid
 
     def start_lap(self, sid, number, t):
-        with self.db:
+        with nullcontext() if self._batch else self.db:
             return self.db.execute(
                 "INSERT INTO laps(sid,number,t0,t1) VALUES(?,?,?,?)", (sid, number, t, t)
             ).lastrowid
@@ -101,7 +103,7 @@ class Archive:
         packed = zlib.compress(
             np.frombuffer(raw, np.uint8).reshape(len(frames), width).T.tobytes(), 3
         )
-        with self.db:
+        with nullcontext() if self._batch else self.db:
             self.db.execute(
                 "INSERT INTO blocks(sid,lid,first,last,count,width,data) VALUES(?,?,?,?,?,?,?)",
                 (sid, lid, frames[0].t, frames[-1].t, len(frames), width, packed),
@@ -109,14 +111,14 @@ class Archive:
             self.db.execute("UPDATE sessions SET duration=? WHERE id=?", (frames[-1].t, sid))
 
     def end_lap(self, lid, t, ms, full, fuel, note):
-        with self.db:
+        with nullcontext() if self._batch else self.db:
             self.db.execute(
                 "UPDATE laps SET t1=?,ms=?,full=?,fuel=?,note=? WHERE id=?",
                 (t, ms, int(full), fuel, note, lid),
             )
 
     def end(self, sid, duration, reason):
-        with self.db:
+        with nullcontext() if self._batch else self.db:
             self.db.execute(
                 "UPDATE sessions SET closed=1,duration=?,reason=? WHERE id=?",
                 (duration, reason, sid),
@@ -241,3 +243,71 @@ class Archive:
             os.replace(output.name, path)
         finally:
             Path(output.name).unlink(missing_ok=True)
+
+    def import_reference(self, path, driver=""):
+        """Reconstruct a single recorded session from a GT7 Race Engineer JSON export."""
+        from .analysis import load_trace
+        from .recording import Recorder
+
+        with Path(path).open("rb") as file:
+            content = file.read(128 * 1024**2 + 1)
+        if len(content) > 128 * 1024**2:
+            raise ValueError("JSON больше 128 МБ. Экспортируйте более короткий заезд.")
+        try:
+            data = json.loads(content)
+            session, frames = data["session"], data["frames"]
+            if data["version"] != 1 or session["mode"] not in ("live", "reference"):
+                raise ValueError
+            track, started = session["track"], session["started"]
+            if (
+                not isinstance(track, str)
+                or type(started) not in (float, int)
+                or not 0 <= started < 4102444800
+                or not isinstance(frames, list)
+                or not frames
+            ):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise ValueError("Нужен JSON с реальной телеметрией из GT7 Race Engineer.") from None
+        del content
+
+        reason = "Импортированный эталон"
+        if driver.strip():
+            reason += " · " + driver.strip()[:80]
+        recorder = Recorder(self, "reference", track[:100])
+        previous = -1.0
+        self._batch = True
+        try:
+            with self.db:
+                for index, record in enumerate(frames, 1):
+                    try:
+                        t = record["t"]
+                        packet = record["packet_base64"]
+                        if (
+                            type(t) not in (float, int)
+                            or not math.isfinite(t)
+                            or not 0 <= t <= 604800
+                            or t < previous
+                            or not isinstance(packet, str)
+                            or len(packet) > 492
+                        ):
+                            raise ValueError
+                        f = parse(base64.b64decode(packet, validate=True), float(t))
+                        if f.car <= 0:
+                            raise ValueError
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        raise ValueError(f"Некорректный кадр телеметрии №{index}.") from None
+                    previous = t
+                    recorder.feed(f)
+                    if recorder.last_sid is not None:
+                        raise ValueError("Файл должен содержать один непрерывный заезд.")
+                recorder.finish(reason)
+                sid = recorder.last_sid
+                laps = [lap for lap in self.laps(sid) if lap["full"]]
+                if not laps:
+                    raise ValueError("В записи нет полного круга от старта до финиша.")
+                self.db.execute("UPDATE sessions SET started=? WHERE id=?", (started, sid))
+                load_trace(self, self.session(sid), min(laps, key=lambda lap: lap["ms"]))
+            return sid
+        finally:
+            self._batch = False

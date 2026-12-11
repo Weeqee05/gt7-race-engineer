@@ -12,7 +12,6 @@ from time import monotonic
 import numpy as np
 
 from .analysis import live_delta, load_trace
-from .demo import RATE, TRACK, Demo
 from .engineer import Engineer
 from .network import Diagnostics, Receiver
 from .recording import Recorder
@@ -36,7 +35,6 @@ class View:
     duration: float = 0
     playhead: float = 0
     paused: bool = False
-    demo: bool = False
     error: str = ""
 
 
@@ -75,7 +73,7 @@ class Runtime:
             self.worker.join()
         self.worker = self.replay = None
 
-    def _new(self, mode, status, track, demo=False, sid=None):
+    def _new(self, mode, status, track, sid=None):
         self.stop()
         self.stop_event.clear()
         with self.lock:
@@ -83,7 +81,6 @@ class Runtime:
                 mode=mode,
                 status=status,
                 track=track,
-                demo=demo,
                 sid=sid,
                 revision=self.view.revision + 1,
             )
@@ -122,29 +119,21 @@ class Runtime:
         self.stop_event.set()
 
     def start(self, mode, settings):
-        if mode not in ("demo", "live"):
+        if mode != "live":
             raise ValueError("Неизвестный режим")
         options = dict(settings)
-        track = TRACK if mode == "demo" else options["track"]
-        self._new(
-            mode,
-            "Запуск демонстрации" if mode == "demo" else "Ожидание ответа PS5",
-            track,
-            mode == "demo",
-        )
-        self.worker = Thread(target=self._capture, args=(mode, track, options), name="gt7-recorder")
+        track = options["track"]
+        self._new("live", "Ожидание ответа PS5", track)
+        self.worker = Thread(target=self._capture, args=(track, options), name="gt7-recorder")
         self.worker.start()
 
-    def _capture(self, mode, track, opt):
+    def _capture(self, track, opt):
         queue = Queue(maxsize=4096)
         done = Event()
 
         def receive():
             try:
-                if mode == "live":
-                    self._live(queue, opt)
-                else:
-                    self._demo(queue, opt["demo_rate"])
+                self._live(queue, opt)
             except Exception as exc:
                 self._error(exc)
             finally:
@@ -164,7 +153,7 @@ class Runtime:
                     coach.finish(sid)
                     self.changed()
 
-                rec = Recorder(db, mode, track, on_lap, on_end)
+                rec = Recorder(db, "live", track, on_lap, on_end)
                 source = Thread(target=receive, name="gt7-source")
                 source.start()
                 last_view = 0.0
@@ -213,7 +202,7 @@ class Runtime:
                                 distance=rec.distance,
                             )
                 finally:
-                    rec.finish("Демонстрация завершена" if mode == "demo" else "Запись остановлена")
+                    rec.finish()
                     if rec.last_sid:
                         self.update(sid=rec.last_sid)
         except Exception as exc:
@@ -224,30 +213,6 @@ class Runtime:
                 source.join()
             self.update(mode="idle", status="Ошибка" if self.view.error else "Запись завершена")
             self.changed()
-
-    def _demo(self, queue, rate):
-        demo = Demo()
-        last_tick = math.ceil(demo.duration * RATE)
-        origin = monotonic()
-        rate = max(1, min(16, rate))
-        self.update(status=f"Демонстрация · ×{rate}")
-        for tick in range(last_tick + 1):
-            if self.stop_event.is_set():
-                break
-            if tick % 4 == 0:
-                delay = origin + tick / (RATE * rate) - monotonic()
-                if delay > 0 and self.stop_event.wait(delay):
-                    break
-            frame = demo.frame(tick)
-            while not self.stop_event.is_set():
-                try:
-                    queue.put(frame, timeout=0.1)
-                    break
-                except Full:
-                    continue
-            if tick % RATE == 0:
-                with self.lock:
-                    self.diag = Diagnostics(status="Симулятор", received=tick + 1, hz=RATE, fmt="C")
 
     def _live(self, queue, opt):
         with closing(Receiver(opt["host"], opt["fmt"])) as receiver:
@@ -276,9 +241,7 @@ class Runtime:
     def start_replay(self, session, speed=1):
         if not session["closed"]:
             raise ValueError("Завершите запись перед повтором")
-        self._new(
-            "replay", "Воспроизведение", session["track"], session["mode"] == "demo", session["id"]
-        )
+        self._new("replay", "Воспроизведение", session["track"], session["id"])
         self.replay = Player(self, session, speed)
         self.worker = Thread(target=self.replay.run, name="gt7-replay")
         self.worker.start()

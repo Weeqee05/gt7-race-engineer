@@ -43,7 +43,7 @@ class Trace:
 
     @property
     def label(self):
-        mode = "Демо" if self.mode == "demo" else "PS5"
+        mode = "Эталон" if self.mode == "reference" else "PS5"
         return f"{mode} · заезд {self.session} · круг {self.number}"
 
 
@@ -146,8 +146,10 @@ def live_delta(ref, frame, distance, elapsed):
 
 
 def align(ref, lap):
-    if (ref.mode, ref.car) != (lap.mode, lap.car) or (
-        ref.track and lap.track and ref.track.casefold() != lap.track.casefold()
+    if (
+        ref.car != lap.car
+        or (ref.mode != lap.mode and {ref.mode, lap.mode} != {"live", "reference"})
+        or (ref.track and lap.track and ref.track.casefold() != lap.track.casefold())
     ):
         raise ValueError("Выберите один режим, автомобиль и трассу")
     if not 0.88 <= lap.distance[-1] / ref.distance[-1] <= 1.12:
@@ -261,10 +263,10 @@ class Comparison:
         diff = self.splits[i] - self.splits[0]
         worst = int(np.argmax(diff))
         if diff[worst] < 0.05:
-            return ["Разница по каждому участку меньше 0,05 с."]
+            return ["На измеренных участках нет потерь от 0,05 с относительно эталона."]
         lo, hi = self.bounds[worst : worst + 2]
         notes = [
-            f"Участок {worst + 1} ({lo:.0f}–{hi:.0f} м). Потеря {diff[worst]:.2f} с к лучшему кругу."
+            f"Участок {worst + 1} ({lo:.0f}–{hi:.0f} м). Потеря {diff[worst]:.2f} с к эталону."
         ]
         delta = self.aligned[i]["delta"]
         ranked = []
@@ -286,9 +288,7 @@ class Comparison:
             x, y = current[key], best[key]
             if x is not None and y is not None and 3 <= abs(x - y) <= 100:
                 where = "раньше" if x < y else "позже"
-                notes.append(
-                    f"{action} на {abs(x - y):.0f} м {where}. Ориентир лучшего круга {y:.0f} м."
-                )
+                notes.append(f"{action} на {abs(x - y):.0f} м {where}. Ориентир эталона {y:.0f} м.")
         gap = best["minimum"] - current["minimum"]
         notes.append(
             f"Минимальная скорость {current['minimum']:.0f} км/ч, на эталоне {best['minimum']:.0f} км/ч."
@@ -306,7 +306,8 @@ def compare(traces):
     if not traces:
         raise ValueError("Выберите хотя бы один полный круг")
     laps = sorted(traces, key=lambda l: l.seconds)
-    ref = laps[0]
+    ref = next((lap for lap in laps if lap.mode == "reference"), laps[0])
+    laps = [ref, *(lap for lap in laps if lap is not ref)]
     aligned = [
         dict(ref.values, delta=np.zeros_like(ref.distance), line=np.zeros_like(ref.distance))
     ]
