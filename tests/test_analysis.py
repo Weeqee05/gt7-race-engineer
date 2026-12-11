@@ -43,6 +43,13 @@ class AnalysisTest(unittest.TestCase):
                 self.assertAlmostEqual(
                     comp.aligned[1]["delta"][-1], comp.laps[1].seconds - comp.ref.seconds
                 )
+                # Comparison uses real archive times even for the second lap.
+                for lap, aligned in zip(comp.laps, comp.aligned):
+                    frames = [f.t for f in db.frames(lid=lap.lid) if f.active]
+                    timeline = aligned["replay_t"]
+                    self.assertTrue(np.all(np.diff(timeline) >= 0))
+                    self.assertTrue(np.isin(timeline, frames).all())
+                    self.assertAlmostEqual(timeline[0], frames[0])
                 self.assertIn("Стабильность", s["report"])
                 self.assertIn("траектори", " ".join(comp.advice(1)) + s["report"])
                 self.assertTrue(any(cat == "fuel" for cat, msg in events))

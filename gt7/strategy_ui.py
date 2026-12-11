@@ -109,7 +109,7 @@ class StrategyPage(Page):
             self.info.setText("Выберите записанную сессию или заполните значения вручную.")
             return
         v, _ = self.app.rt.state()
-        if v.sid == sid and v.frame:
+        if v.mode in ("live", "replay") and v.sid == sid and v.frame:
             self.apply(v.frame)
         else:
 

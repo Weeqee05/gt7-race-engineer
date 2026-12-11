@@ -20,24 +20,33 @@ class Recorder:
         self.lid = None
         self.elapsed = None
         self.distance = 0.0
+        self.issue = None
+
+    @property
+    def clean(self):
+        return self.issue is None
+
+    def invalidate(self, reason):
+        if self.issue is None:
+            self.issue = reason
 
     def flush(self):
         if self.buffer:
             self.db.append(self.sid, self.lid, self.buffer)
             self.buffer.clear()
 
-    def _lap(self, f, saw_start):
+    def _lap(self, f, saw_start, reason="Запись началась после старта круга"):
         self.lid = self.db.start_lap(self.sid, f.lap, f.t)
         self.start_t = f.t
         self.running_time = 0.0
         self.elapsed = f.clock_ms / 1000 if f.clock_ms is not None else (0.0 if saw_start else None)
         self.distance = 0.0
-        self.clean = saw_start
+        self.issue = None if saw_start else reason
         self.start_fuel = f.fuel
         self.refuel = False
         self.lap_number = f.lap
 
-    def feed(self, sample: Frame):
+    def feed(self, sample: Frame, *, dropped=False):
         if self.sid is not None and (
             not sample.flags & 1 or sample.flags & 4 or (sample.lap <= 0 and not sample.flags & 2)
         ):
@@ -61,11 +70,23 @@ class Recorder:
         f = replace(sample, t=max(0.0, sample.t - self.origin))
         if self.prev is None:
             saw_line = f.clock_ms is not None and f.clock_ms <= 120
-            self._lap(f, saw_line)
+            self._lap(
+                f,
+                saw_line,
+                "Нет таймера старта в полученном формате"
+                if f.clock_ms is None
+                else "Запись началась после старта круга",
+            )
+            if dropped:
+                self.invalidate("Часть кадров потеряна в очереди записи")
         else:
             dt = f.t - self.prev.t
-            if dt < 0 or (dt > 0.65 and self.prev.active and f.active):
-                self.clean = False
+            if dropped:
+                self.invalidate("Часть кадров потеряна в очереди записи")
+            if dt < 0:
+                self.invalidate("Нарушен порядок временных меток")
+            elif dt > 0.65 and self.prev.active and f.active:
+                self.invalidate("Разрыв телеметрии внутри круга")
             step = (
                 (f.x - self.prev.x) ** 2 + (f.y - self.prev.y) ** 2 + (f.z - self.prev.z) ** 2
             ) ** 0.5
@@ -73,16 +94,17 @@ class Recorder:
                 self.running_time += max(0, dt)
                 plausible = 12 + max(abs(f.kmh), abs(self.prev.kmh)) / 3.6 * max(0, dt) * 1.8
                 if step > plausible:
-                    self.clean = False
+                    self.invalidate("Скачок координат внутри круга")
             if f.active and f.lap != self.lap_number:
                 sequential = f.lap == self.lap_number + 1
                 duration = f.last_ms / 1000
-                full = (
-                    self.clean
-                    and sequential
-                    and duration > 0
-                    and abs(self.running_time - duration) < max(1.0, 0.04 * duration)
-                )
+                if not sequential:
+                    self.invalidate("Пропущено пересечение линии финиша")
+                elif duration <= 0:
+                    self.invalidate("GT7 не передала время завершённого круга")
+                elif abs(self.running_time - duration) >= max(1.0, 0.04 * duration):
+                    self.invalidate("Время записи не совпало со временем GT7")
+                full = self.clean
                 burn = self.start_fuel - f.fuel
                 fuel = burn if full and not self.refuel and f.tank > 0 and burn > 0.005 else None
                 old_lid = self.lid
@@ -94,9 +116,14 @@ class Recorder:
                     observed_ms,
                     full,
                     fuel,
-                    "Полный круг" if full else "Неполная запись",
+                    "Полный круг" if full else self.issue,
                 )
-                self._lap(f, sequential and dt <= 0.65)
+                # The new lap can start clean even if the previous one had a gap elsewhere.
+                self._lap(
+                    f,
+                    sequential and 0 <= dt <= 0.65 and not dropped,
+                    "Пропущено начало круга при переходе через линию",
+                )
                 if full and self.on_lap:
                     self.on_lap(self.sid, old_lid, f)
             elif f.active and self.prev.active:
@@ -120,7 +147,15 @@ class Recorder:
             return
         self.flush()
         sid = self.sid
-        self.db.end_lap(self.lid, self.prev.t, None, False, None, "Незавершённый круг")
+        note = f"{reason} до подтверждённого финиша"
+        note = {
+            "Потеря связи": "Связь с PS5 пропала до финиша круга",
+            "Финиш гонки": "После финиша гонки новый круг не завершён",
+            "Выход с трассы": "Выход из заезда до финиша круга",
+        }.get(reason, note)
+        if self.issue and reason != "Финиш гонки" and self.issue not in note:
+            note = f"{note}. {self.issue}"
+        self.db.end_lap(self.lid, self.prev.t, None, False, None, note)
         self.db.end(sid, self.prev.t, reason)
         self.sid = None
         self.lid = None

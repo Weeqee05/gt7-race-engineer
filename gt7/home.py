@@ -102,9 +102,15 @@ class Home(Page):
                 s for s in sessions if s["mode"] == "reference" and compatible_reference(record, s)
             ]
         )
+        pinned = self.app.db.pinned_lap(record["car"], record["track"]) if record else None
         # Changes to an open recording need not reload the same completed session.
         key = (
-            (record["id"], record["track"], tuple((s["id"], s["track"]) for s in references))
+            (
+                record["id"],
+                record["track"],
+                pinned["id"] if pinned else None,
+                tuple((s["id"], s["track"]) for s in references),
+            )
             if record
             else None
         )
@@ -180,20 +186,27 @@ class Home(Page):
         )
         comparison = overview.comparison
         external = comparison is not None and comparison.ref.mode == "reference"
-        if external:
-            gap = comparison.laps[1].seconds - comparison.ref.seconds
-            self.delta.setText(f"{gap:+.3f} с")
-            self.delta.setStyleSheet(f"color: {ACCENT if gap > 0 else MINT};")
-            self.delta_caption.setText(f"к эталону {laptime(comparison.ref.seconds * 1000)}")
-            self.delta.show()
-            self.delta_caption.show()
+        has_baseline = overview.has_pin or external
+        self.delta_caption.setVisible(has_baseline)
+        if has_baseline:
+            if comparison is None or overview.baseline_error:
+                self.delta_caption.setText(
+                    overview.baseline_error or "Этот круг закреплён как эталон"
+                )
+            else:
+                gap = comparison.laps[1].seconds - comparison.ref.seconds
+                self.delta.setText(f"{gap:+.3f} с")
+                self.delta.setStyleSheet(f"color: {ACCENT if gap > 0 else MINT};")
+                name = "к закреплённому" if overview.has_pin else "к эталону"
+                self.delta_caption.setText(f"{name} {laptime(comparison.ref.seconds * 1000)}")
+                self.delta.show()
 
         if overview.section is not None:
             section = comparison.regions[overview.section]
             caption = "Участок с наибольшей потерей"
             own = (
-                "К лучшему кругу эталона"
-                if external
+                "К кругу эталона"
+                if has_baseline
                 else f"Круг {comparison.laps[1].number} к своему лучшему"
             )
             self.loss.setText(f"{section.title}  ·  +{overview.loss:.2f} с")

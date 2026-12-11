@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .references import track_key
+
 CHANNELS = {
     "speed": ("Скорость", "км/ч"),
     "brake": ("Тормоз", "%"),
@@ -25,6 +27,12 @@ def laptime(ms):
     return f"{minutes}:{rest // 1000:02}.{rest % 1000:03}"
 
 
+def nearest_index(axis, values):
+    right = np.clip(np.searchsorted(axis, values), 0, len(axis) - 1)
+    left = np.maximum(0, right - 1)
+    return np.where(abs(values - axis[left]) <= abs(axis[right] - values), left, right)
+
+
 @dataclass(slots=True)
 class Trace:
     session: int
@@ -36,6 +44,7 @@ class Trace:
     distance: np.ndarray
     xyz: np.ndarray
     values: dict
+    replay_times: np.ndarray
 
     @property
     def seconds(self):
@@ -60,7 +69,7 @@ def load_trace(db, session, lap):
             if prev is not None and prev.active:
                 elapsed += max(0, f.t - prev.t)
             clock = f.clock_ms / 1000 if f.clock_ms is not None else elapsed
-            rows.append((clock, f.x, f.y, f.z, f.kmh, f.brake, f.throttle, f.gear, f.rpm))
+            rows.append((clock, f.x, f.y, f.z, f.kmh, f.brake, f.throttle, f.gear, f.rpm, f.t))
         prev = f
     if len(rows) < 12:
         raise ValueError("Недостаточно точек на круге")
@@ -77,6 +86,7 @@ def load_trace(db, session, lap):
     data[:, 0] = np.minimum(times, duration)
     end = data[0].copy()
     end[0] = duration
+    end[-1] = data[-1, -1]
     data = np.vstack((data, end))
     s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(data[:, 1:4], axis=0), axis=1))]
     if s[-1] < 100:
@@ -84,7 +94,9 @@ def load_trace(db, session, lap):
     # Keep the time of departure at a repeated position, so stops cost time.
     moving = np.r_[np.diff(s) > 1e-5, True]
     grid = np.linspace(0, s[-1], min(1801, max(101, math.ceil(s[-1] / 2))))
-    cols = np.column_stack([np.interp(grid, s[moving], col[moving]) for col in data.T])
+    cols = np.column_stack([np.interp(grid, s[moving], col[moving]) for col in data[:, :-1].T])
+    replay_times = data[moving, -1][nearest_index(s[moving], grid)]
+    replay_times[0] = data[0, -1]
     cols[0, 0] = 0
     cols[-1, 0] = duration
     # Smooth the finite difference over ~12 m; distance-domain derivative v*dv/ds.
@@ -112,6 +124,7 @@ def load_trace(db, session, lap):
         grid,
         cols[:, 1:4],
         values,
+        replay_times,
     )
 
 
@@ -151,7 +164,7 @@ def align(ref, lap):
     if (
         ref.car != lap.car
         or (ref.mode != lap.mode and {ref.mode, lap.mode} != {"live", "reference"})
-        or (ref.track and lap.track and ref.track.casefold() != lap.track.casefold())
+        or (ref.track and lap.track and track_key(ref.track) != track_key(lap.track))
     ):
         raise ValueError("Выберите один режим, автомобиль и трассу")
     if not 0.88 <= lap.distance[-1] / ref.distance[-1] <= 1.12:
@@ -178,6 +191,9 @@ def align(ref, lap):
     aligned["time"][0], aligned["time"][-1] = 0, lap.seconds
     aligned["delta"] = aligned["time"] - ref.values["time"]
     aligned["line"] = resample(errors)
+    aligned["xyz"] = np.column_stack([resample(axis) for axis in lap.xyz.T])
+    aligned["replay_t"] = lap.replay_times[keep][nearest_index(positions[keep], ref.distance)]
+    aligned["replay_t"][0] = lap.replay_times[0]
     return aligned
 
 
@@ -304,14 +320,25 @@ class Comparison:
         return notes
 
 
-def compare(traces):
+def compare(traces, *, reference=None):
     if not traces:
         raise ValueError("Выберите хотя бы один полный круг")
     laps = sorted(traces, key=lambda l: l.seconds)
-    ref = next((lap for lap in laps if lap.mode == "reference"), laps[0])
+    if reference is None:
+        ref = next((lap for lap in laps if lap.mode == "reference"), laps[0])
+    else:
+        ref = next((lap for lap in laps if lap.lid == reference), None)
+        if ref is None:
+            raise ValueError("Закреплённого круга нет в сравнении.")
     laps = [ref, *(lap for lap in laps if lap is not ref)]
     aligned = [
-        dict(ref.values, delta=np.zeros_like(ref.distance), line=np.zeros_like(ref.distance))
+        dict(
+            ref.values,
+            delta=np.zeros_like(ref.distance),
+            line=np.zeros_like(ref.distance),
+            xyz=ref.xyz,
+            replay_t=ref.replay_times,
+        )
     ]
     aligned.extend(align(ref, lap) for lap in laps[1:])
     bounds = np.linspace(0, ref.distance[-1], SECTORS + 1)

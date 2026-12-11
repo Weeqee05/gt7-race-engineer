@@ -30,6 +30,8 @@ class View:
     frame: object = None
     elapsed: float | None = None
     delta: float | None = None
+    pinned_delta: bool = False
+    lap_issue: str = ""
     distance: float = 0
     dropped: int = 0
     revision: int = 0
@@ -140,7 +142,7 @@ class Runtime:
 
     def _capture_leaderboard(self, host, track, driver, result_ms):
         lap = FlyingLap(result_ms)
-        status = "Нет полного круга. Проверьте время и запустите повтор с начала."
+        status = None
         try:
             with closing(Receiver(host, "C")) as receiver:
                 generation = 0
@@ -152,7 +154,7 @@ class Runtime:
                         self.diag = diag
                     if generation != diag.reset:
                         generation = diag.reset
-                        lap.reset()
+                        lap.reset("Связь с PS5 пропала во время повтора. Запустите повтор заново.")
                         self.update(frame=None, elapsed=None)
                     if frame is None:
                         if not diag.host:
@@ -179,6 +181,7 @@ class Runtime:
             self._error(exc)
             status = "Ошибка при записи повтора"
         finally:
+            status = status or lap.incomplete_reason()
             self.update(mode="idle", status=status)
             self.events.put(("leaderboard_result", status))
             self.changed()
@@ -196,6 +199,7 @@ class Runtime:
                 done.set()
 
         source = None
+        archived = False
         try:
             with closing(Archive(self.folder)) as db:
                 coach = Engineer(db, lambda category, msg: self.events.put((category, msg)))
@@ -213,7 +217,7 @@ class Runtime:
                 source = Thread(target=receive, name="gt7-source")
                 source.start()
                 last_view = 0.0
-                last_drop = 0
+                pinned_trace = None
                 try:
                     while not done.is_set() or not queue.empty():
                         try:
@@ -224,15 +228,27 @@ class Runtime:
                             rec.finish(item)
                             with self.lock:
                                 self._clear_charts()
-                            self.update(frame=None, elapsed=None, delta=None, distance=0)
+                            self.update(
+                                frame=None,
+                                elapsed=None,
+                                delta=None,
+                                pinned_delta=False,
+                                lap_issue="",
+                                distance=0,
+                            )
                             continue
+                        # The source attaches overflow to its next accepted packet.
+                        packet, overflow = item if isinstance(item, tuple) else (item, False)
                         previous_sid = rec.sid
-                        if rec.sid is None and item.total_laps > 0 and item.lap > item.total_laps:
+                        if (
+                            rec.sid is None
+                            and packet.total_laps > 0
+                            and packet.lap > packet.total_laps
+                        ):
                             continue
-                        f = rec.feed(item)
-                        if self.view.dropped != last_drop:
-                            rec.clean = False
-                            last_drop = self.view.dropped
+                        f = rec.feed(packet, dropped=overflow)
+                        if rec.sid != previous_sid:
+                            pinned_trace = self._pinned_trace(db, track, f.car) if rec.sid else None
                         if rec.sid is not None:
                             coach.observe(rec.sid, f)
                         if previous_sid != rec.sid:
@@ -246,7 +262,7 @@ class Runtime:
                         if now - last_view >= 1 / 30 or done.is_set():
                             last_view = now
                             delta = (
-                                live_delta(coach.ref, f, rec.distance, rec.elapsed)
+                                live_delta(pinned_trace or coach.ref, f, rec.distance, rec.elapsed)
                                 if rec.lid and rec.clean
                                 else None
                             )
@@ -255,11 +271,14 @@ class Runtime:
                                 sid=rec.sid or rec.last_sid,
                                 elapsed=rec.elapsed,
                                 delta=delta,
+                                pinned_delta=pinned_trace is not None,
+                                lap_issue=rec.issue if rec.sid and rec.issue else "",
                                 distance=rec.distance,
                             )
                 finally:
                     rec.finish()
                     if rec.last_sid:
+                        archived = True
                         self.update(sid=rec.last_sid)
         except Exception as exc:
             self._error(exc)
@@ -267,12 +286,37 @@ class Runtime:
             self.stop_event.set()
             if source:
                 source.join()
-            self.update(mode="idle", status="Ошибка" if self.view.error else "Запись завершена")
+            status = "Запись завершена"
+            if self.view.error:
+                status = "Ошибка"
+            elif not archived:
+                _, diag = self.state()
+                if diag.received:
+                    status = "Пакеты получены, но активный заезд GT7 не обнаружен."
+                elif diag.invalid:
+                    status = (
+                        "Пакеты пришли, но их формат не распознан. Проверьте формат в настройках."
+                    )
+                else:
+                    status = "Нет пакетов PS5. Проверьте IP и локальную сеть, затем выедьте на трассу в GT7."
+                self.events.put(("recording_result", status))
+            self.update(mode="idle", status=status)
             self.changed()
+
+    @staticmethod
+    def _pinned_trace(db, track, car):
+        pinned = db.pinned_lap(car, track)
+        if pinned:
+            try:
+                return load_trace(db, db.session(pinned["sid"]), pinned)
+            except ValueError as exc:
+                log.info("Закреплённый эталон недоступен: %s", exc)
+        return None
 
     def _live(self, queue, opt):
         with closing(Receiver(opt["host"], opt["fmt"])) as receiver:
             generation = 0
+            overflow = False
             while not self.stop_event.is_set():
                 frame = receiver.poll()
                 diag = replace(receiver.diag)
@@ -289,16 +333,19 @@ class Runtime:
                             continue
                 if frame is not None:
                     try:
-                        queue.put_nowait(frame)
+                        queue.put_nowait((frame, overflow))
+                        overflow = False
                     except Full:
+                        overflow = True
                         with self.lock:
                             self.view.dropped += 1
 
-    def start_replay(self, session, speed=1):
+    def start_replay(self, session, speed=1, *, position=0, paused=False):
         if not session["closed"]:
             raise ValueError("Завершите запись перед повтором")
         self._new("replay", "Воспроизведение", session["track"], session["id"])
         self.replay = Player(self, session, speed)
+        self.replay.control(position=position, paused=paused)
         self.worker = Thread(target=self.replay.run, name="gt7-replay")
         self.worker.start()
 

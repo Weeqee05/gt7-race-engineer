@@ -6,6 +6,7 @@ from functools import cached_property
 import numpy as np
 
 from .analysis import Comparison, compare, load_trace
+from .references import track_key
 
 
 @dataclass
@@ -15,6 +16,8 @@ class Overview:
     section: int | None = None
     loss: float = 0.0
     advice: str = ""
+    has_pin: bool = False
+    baseline_error: str = ""
 
     @cached_property
     def highlight(self):
@@ -35,8 +38,8 @@ class Overview:
 def compatible_reference(session, other):
     if session["car"] != other["car"] or not other["closed"] or not other["best"]:
         return False
-    track = session["track"].strip().casefold()
-    ref_track = other["track"].strip().casefold()
+    track = track_key(session["track"])
+    ref_track = track_key(other["track"])
     return not track or not ref_track or track == ref_track
 
 
@@ -53,8 +56,18 @@ def load_overview(db, sid, references):
     except ValueError:
         return Overview(outline(db, full[:1]))
     comparison = None
-    # Shortest compatible reference first. The comparison also checks the actual geometry.
-    for ref_id in references:
+    pinned = db.pinned_lap(session["car"], session["track"])
+    if pinned:
+        path = best.xyz[:, [0, 2]]
+        if pinned["id"] == best.lid:
+            return Overview(path, has_pin=True)
+        try:
+            baseline = load_trace(db, db.session(pinned["sid"]), pinned)
+            comparison = compare([baseline, best], reference=baseline.lid)
+        except ValueError as exc:
+            return Overview(path, has_pin=True, baseline_error=f"Эталон недоступен. {exc}")
+    # Without a pin, find the fastest compatible imported reference.
+    for ref_id in () if pinned else references:
         reference = db.session(ref_id)
         if not reference or not compatible_reference(session, reference):
             continue
@@ -82,7 +95,7 @@ def load_overview(db, sid, references):
         return Overview(best.xyz[:, [0, 2]])
 
     ref = comparison.ref
-    overview = Overview(ref.xyz[:, [0, 2]], comparison)
+    overview = Overview(ref.xyz[:, [0, 2]], comparison, has_pin=pinned is not None)
     delta = comparison.aligned[1]["delta"]
     losses = [
         float(np.diff(np.interp([zone.start, zone.end], ref.distance, delta))[0])

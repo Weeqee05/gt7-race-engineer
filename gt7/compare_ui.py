@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QComboBox, QListWidget, QListWidgetItem
 
-from .analysis import CHANNELS, SECTORS, compare, laptime, load_trace
+from .analysis import CHANNELS, SECTORS, compare, laptime, load_trace, nearest_index
 from .overview import recommendation
 from .settings import car_name
 from .widgets import (
@@ -35,6 +35,7 @@ class ComparePage(Page):
         self.ids = []
         self.token = 0
         self.focused_section = None
+        self.distance_cursor = None
         controls, lay = card()
         self.session = QComboBox()
         self.session.currentIndexChanged.connect(self.pick_session)
@@ -56,14 +57,29 @@ class ComparePage(Page):
         self.graph = plot("Дистанция по эталону, м")
         self.graph.addLegend(offset=(8, 5), labelTextColor="#e5ecec")
         self.graph.setMinimumHeight(200)
+        self.graph.scene().sigMouseClicked.connect(self.graph_clicked)
+        self.cursor_line = pg.InfiniteLine(angle=90, pen=pg.mkPen(MINT, width=1.5))
         lay.addWidget(self.graph)
+        self.cursor_readout = label(
+            "Щёлкните по графику или карте, чтобы сравнить одну точку.", "mono", True
+        )
+        lay.addWidget(self.cursor_readout)
+        self.replay_lap = QComboBox()
+        self.replay_lap.currentIndexChanged.connect(self.update_replay_action)
+        self.replay_point = button("Повтор с этой точки", self.preview_cursor, "quiet")
+        self.replay_point.setEnabled(False)
+        lay.addLayout(
+            row(
+                self.replay_lap, self.replay_point, button("На карту", self.open_map, "quiet"), None
+            )
+        )
         self.body.addWidget(graph)
         detail, lay = card("Сопоставимые участки")
         self.sector = QComboBox()
         self.sector.addItems([f"Участок {i + 1}" for i in range(SECTORS)])
         self.sector.currentIndexChanged.connect(self.select_section)
         self.best = label("Потенциальный круг —", "accent")
-        lay.addLayout(row(self.sector, self.best, None, button("На карту", self.open_map, "quiet")))
+        lay.addLayout(row(self.sector, self.best, None))
         self.details = table(
             ["Круг", "Время", "Мин., км/ч", "Тормоз с, м", "Газ с, м", "Линия RMS, м"]
         )
@@ -91,6 +107,7 @@ class ComparePage(Page):
             ids or ([self.session.currentData()] if self.session.currentData() else []),
             preserve=True,
         )
+        self.update_replay_action()
 
     def pick_session(self):
         sid = self.session.currentData()
@@ -101,7 +118,11 @@ class ComparePage(Page):
         self.token += 1
         self.comp = None
         self.focused_section = None
+        self.distance_cursor = None
         self.graph.clear()
+        self.replay_lap.clear()
+        self.update_replay_action()
+        self.cursor_readout.setText("Щёлкните по графику или карте, чтобы сравнить одну точку.")
         self.details.setRowCount(0)
         self.best.setText("Потенциальный круг —")
         self.tip.clear()
@@ -177,6 +198,10 @@ class ComparePage(Page):
     def show_comparison(self, result, sector=None):
         self.comp = result
         self.focused_section = sector
+        self.replay_lap.clear()
+        self.replay_lap.addItems([lap.label for lap in result.laps])
+        self.replay_lap.setCurrentIndex(min(1, len(result.laps) - 1))
+        self.update_replay_action()
         with_signals = self.sector.blockSignals(True)
         self.sector.clear()
         self.sector.addItems([section.title for section in result.regions])
@@ -189,7 +214,7 @@ class ComparePage(Page):
         self.draw_detail()
         self.app.map_page.set_comparison(result)
 
-    def open_section(self, result, sector):
+    def open_result(self, result, sector=None, channel=None):
         ids = list(dict.fromkeys(lap.session for lap in result.laps))
         self.clear_result()
         blocked = self.session.blockSignals(True)
@@ -204,9 +229,84 @@ class ComparePage(Page):
                 item.setCheckState(
                     Qt.CheckState.Checked if key in selected else Qt.CheckState.Unchecked
                 )
-        self.channel.setCurrentIndex(self.channel.findData("delta"))
+        if channel:
+            self.channel.setCurrentIndex(self.channel.findData(channel))
         self.app.go(2)
         self.show_comparison(result, sector)
+
+    def open_section(self, result, sector):
+        self.open_result(result, sector, channel="delta")
+
+    def graph_clicked(self, event):
+        if (
+            self.comp
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.graph.getViewBox().sceneBoundingRect().contains(event.scenePos())
+        ):
+            point = self.graph.getViewBox().mapSceneToView(event.scenePos())
+            self.set_cursor(point.x(), seek=True)
+
+    def set_cursor(self, distance, *, lap_index=None, seek=False):
+        if self.comp is None:
+            return
+        if lap_index is not None:
+            self.replay_lap.setCurrentIndex(lap_index)
+        grid = self.comp.ref.distance
+        self.distance_cursor = float(np.clip(distance, grid[0], grid[-1]))
+        where = self.distance_cursor
+        if self.cursor_line not in self.graph.getPlotItem().items:
+            self.graph.addItem(self.cursor_line, ignoreBounds=True)
+        self.cursor_line.setPos(where)
+        values = [f"{where:.0f} м по эталону"]
+        for lap, aligned in zip(self.comp.laps, self.comp.aligned):
+            speed, brake, gas = (
+                np.interp(where, grid, aligned[c]) for c in ("speed", "brake", "gas")
+            )
+            values.append(
+                f"{lap.label}  ·  {speed:.0f} км/ч  ·  Тормоз {brake:.0f}%  ·  Газ {gas:.0f}%"
+            )
+        self.cursor_readout.setText("\n".join(values))
+        self.update_replay_action()
+        self.app.map_page.sync_cursor()
+        if seek:
+            target = self.cursor_target(self.replay_lap.currentIndex())
+            if target:
+                self.app.seek_active_replay(*target)
+
+    def cursor_target(self, index):
+        if (
+            self.comp is None
+            or self.distance_cursor is None
+            or not 0 <= index < len(self.comp.laps)
+        ):
+            return None
+        lap = self.comp.laps[index]
+        aligned = self.comp.aligned[index]
+        sample = nearest_index(self.comp.ref.distance, self.distance_cursor)
+        position = float(aligned["replay_t"][sample])
+        return lap.session, position
+
+    def update_replay_action(self):
+        target = self.cursor_target(self.replay_lap.currentIndex())
+        session = self.app.session_cache.get(target[0]) if target else None
+        self.replay_point.setEnabled(bool(session and session["closed"]))
+
+    def preview_cursor(self, index=None):
+        target = self.cursor_target(self.replay_lap.currentIndex() if index is None else index)
+        if target:
+            self.app.play_comparison_point(*target)
+
+    def follow_replay(self, view):
+        if self.comp is None or view.mode != "replay" or view.frame is None or view.frame.flags & 2:
+            return
+        for lap, aligned in zip(self.comp.laps, self.comp.aligned):
+            if lap.session != view.sid or lap.number != view.frame.lap:
+                continue
+            timeline = aligned["replay_t"]
+            distance = np.interp(view.frame.t, timeline, self.comp.ref.distance)
+            if self.distance_cursor is None or abs(self.distance_cursor - distance) > 0.25:
+                self.set_cursor(distance)
+            return
 
     def select_section(self, index):
         self.focused_section = index
@@ -234,6 +334,9 @@ class ComparePage(Page):
             )
         self.graph.enableAutoRange()
         self.zoom_section()
+        if self.distance_cursor is not None:
+            self.graph.addItem(self.cursor_line, ignoreBounds=True)
+            self.cursor_line.setPos(self.distance_cursor)
 
     def draw_detail(self):
         self.details.setRowCount(0)
@@ -271,7 +374,12 @@ class ComparePage(Page):
         self.app.go(3)
         if self.comp:
             self.app.map_page.source.setCurrentIndex(1)
-            self.app.map_page.sector.setCurrentIndex(self.sector.currentIndex() + 1)
+            section = self.comp.regions[self.sector.currentIndex()]
+            distance = self.distance_cursor
+            show_section = distance is None or section.start <= distance <= section.end
+            self.app.map_page.sector.setCurrentIndex(
+                self.sector.currentIndex() + 1 if show_section else 0
+            )
 
 
 class MapPage(Page):
@@ -300,11 +408,18 @@ class MapPage(Page):
         self.body.addWidget(box)
         self.location = label("Выберите точку на карте, чтобы прочитать измерения.", "muted", True)
         self.body.addWidget(self.location)
-        self.body.addLayout(row(button("Выбрать круги", lambda: app.go(2)), None))
+        self.replay_point = button(
+            "Повтор с этой точки",
+            lambda: app.compare_page.preview_cursor(self.lap.currentIndex()),
+            "quiet",
+        )
+        self.replay_point.setEnabled(False)
+        self.body.addLayout(row(button("К графикам", lambda: app.go(2)), self.replay_point, None))
         self.body.addStretch()
         self.coords = self.vals = self.along = None
         self.unit = ""
         self.fixed_view = False
+        self.markers = None
         self.source.currentIndexChanged.connect(self.source_changed)
         self.channel.currentIndexChanged.connect(self.redraw)
         self.lap.currentIndexChanged.connect(self.redraw)
@@ -362,6 +477,9 @@ class MapPage(Page):
 
     def redraw(self):
         self.graph.clear()
+        self.markers = None
+        self.replay_point.setEnabled(False)
+        self.location.setText("Выберите точку на карте, чтобы прочитать измерения.")
         self.coords = self.vals = self.along = None
         historic = self.source.currentIndex() == 1
         self.lap.setEnabled(historic and self.comp is not None)
@@ -469,12 +587,57 @@ class MapPage(Page):
         )
         if not self.fixed_view:
             self.graph.autoRange()
+        self.sync_cursor()
+
+    def sync_cursor(self):
+        compare_page = getattr(self.app, "compare_page", None)
+        if (
+            compare_page is None
+            or self.source.currentIndex() != 1
+            or self.comp is None
+            or self.coords is None
+        ):
+            return
+        distance = compare_page.distance_cursor
+        if distance is None:
+            return
+        grid = self.comp.ref.distance
+        points = []
+        for i, aligned in enumerate(self.comp.aligned):
+            xyz = aligned["xyz"]
+            points.append(
+                dict(
+                    pos=(
+                        float(np.interp(distance, grid, xyz[:, 0])),
+                        float(np.interp(distance, grid, xyz[:, 2])),
+                    ),
+                    brush=pg.mkBrush(COLORS[i % len(COLORS)]),
+                )
+            )
+        if self.markers is None:
+            self.markers = pg.ScatterPlotItem(size=11, pen=pg.mkPen("#eef2f4", width=1.5))
+            self.markers.setZValue(100)
+            self.graph.addItem(self.markers, ignoreBounds=True)
+        self.markers.setData(spots=points)
+        self.location.setText(compare_page.cursor_readout.text())
+        target = compare_page.cursor_target(self.lap.currentIndex())
+        session = self.app.session_cache.get(target[0]) if target else None
+        self.replay_point.setEnabled(bool(session and session["closed"]))
 
     def clicked(self, event):
-        if self.coords is None or event.button() != Qt.MouseButton.LeftButton:
+        if (
+            self.coords is None
+            or event.button() != Qt.MouseButton.LeftButton
+            or not self.graph.getViewBox().sceneBoundingRect().contains(event.scenePos())
+        ):
             return
         point = self.graph.getViewBox().mapSceneToView(event.scenePos())
         j = np.argmin(np.linalg.norm(self.coords - [point.x(), point.y()], axis=1))
+        if self.source.currentIndex() == 1:
+            self.app.compare_page.set_cursor(
+                self.along[j], lap_index=self.lap.currentIndex(), seek=True
+            )
+            return
         self.location.setText(
             f"Дистанция {self.along[j]:.0f} м    ·    {self.channel.currentText()} "
             f"{self.vals[j]:.2f} {self.unit}    ·    X {self.coords[j, 0]:.1f}   Z {self.coords[j, 1]:.1f}"

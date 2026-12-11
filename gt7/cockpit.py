@@ -105,6 +105,9 @@ class Cockpit(Page):
             if v.mode != "replay"
             else f"Локальная запись  ·  {v.playhead:.1f} / {v.duration:.1f} с"
         )
+        self.delta.detail.setText(
+            "К закреплённому эталону" if v.pinned_delta else "К лучшему на дистанции"
+        )
         f = v.frame
         if f is None:
             self.warning.setText(v.status)
@@ -130,6 +133,8 @@ class Cockpit(Page):
             alerts.append(f"Температура выше заданных {threshold} °C")
         if f.tank > 0 and f.fuel / f.tank < 0.06:
             alerts.append("В баке меньше 6 % топлива")
+        if v.lap_issue:
+            alerts.append(v.lap_issue)
         self.warning.setText("   /   ".join(alerts) or v.status)
         self.speed.value.setText(f"{f.kmh:.0f}")
         self.gear.value.setText("R" if f.gear == 0 else "—" if f.gear == 15 else str(f.gear))

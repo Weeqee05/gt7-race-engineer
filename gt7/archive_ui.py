@@ -6,17 +6,20 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFileDialog,
     QInputDialog,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QVBoxLayout,
 )
 
 from .analysis import laptime
 from .compare_ui import session_title
 from .home import stamp
 from .local_voice import local_comment
+from .references import reference_comparison
 from .settings import CATEGORIES, car_name
 from .widgets import MINT, Metric, Page, button, card, cells, label, plot, row, table
 
@@ -88,6 +91,19 @@ class History(Page):
                 button("Удалить", self.remove, "quiet"),
             )
         )
+        self.pin_action = button("Закрепить круг", self.pin, "quiet")
+        self.unpin_action = button("Снять закрепление", self.unpin, "quiet")
+        self.compare_pin_action = button("Сравнить с закреплённым", self.compare_pinned)
+        self.lap_log_action = button("Круги и статус записи", self.lap_log, "quiet")
+        self.body.addLayout(
+            row(
+                self.pin_action,
+                self.unpin_action,
+                self.compare_pin_action,
+                None,
+                self.lap_log_action,
+            )
+        )
         self.body.addStretch()
         self.find.textChanged.connect(self.draw)
         self.mode.currentIndexChanged.connect(self.draw)
@@ -146,14 +162,25 @@ class History(Page):
 
     def description(self):
         ids = self.ids()
-        if len(ids) == 1:
-            s = self.app.db.session(ids[0])
-            if s:
-                burn = f"{s['burn']:.2f} л/круг" if s["burn"] else "—"
-                self.hint.setText(
-                    f"Средний темп {laptime(s['average'])}   ·   Расход {burn}   ·   "
-                    f"{s['reason'] or 'Идёт запись'}"
-                )
+        s = self.app.db.session(ids[0]) if len(ids) == 1 else None
+        pinned = self.app.db.pinned_lap(s["car"], s["track"]) if s else None
+        self.pin_action.setEnabled(bool(s and s["closed"] and s["best"]))
+        is_pinned = bool(pinned and pinned["sid"] == s["id"])
+        self.unpin_action.setEnabled(is_pinned)
+        self.compare_pin_action.setEnabled(bool(pinned and s["mode"] == "live" and s["best"]))
+        self.lap_log_action.setEnabled(s is not None)
+        if s:
+            burn = f"{s['burn']:.2f} л/круг" if s["burn"] else "—"
+            details = [
+                f"Средний темп {laptime(s['average'])}",
+                f"Расход {burn}",
+                s["reason"] or "Идёт запись",
+            ]
+            if is_pinned:
+                details.append(f"Круг {pinned['number']} закреплён · {laptime(pinned['ms'])}")
+            elif pinned:
+                details.append(f"Эталон · заезд {pinned['sid']}, круг {pinned['number']}")
+            self.hint.setText("   ·   ".join(details))
         else:
             self.hint.setText(
                 "Выделите заезды с Ctrl или Shift для сравнения."
@@ -162,6 +189,90 @@ class History(Page):
                 if self.records
                 else "Здесь будут ваши заезды PS5 и импортированные эталоны."
             )
+
+    def pin(self):
+        s = self.one()
+        if not s:
+            return
+        if not s["track"].strip():
+            self.app.notice("Сначала укажите название трассы у выбранного заезда.")
+            return
+        laps = sorted(
+            (lap for lap in self.app.db.laps(s["id"]) if lap["full"]), key=lambda lap: lap["ms"]
+        )
+        options = [
+            f"Круг {lap['number']} · {laptime(lap['ms'])} · {duration(lap['t0'])} от начала"
+            for lap in laps
+        ]
+        if not options:
+            self.app.notice("Закрепить можно только полностью записанный круг.")
+            return
+        option, ok = QInputDialog.getItem(
+            self, "Закрепить круг", "Эталон для этой трассы и автомобиля", options, 0, False
+        )
+        if ok:
+            self.pin_lap(s["id"], laps[options.index(option)]["id"])
+
+    def pin_lap(self, sid, lid):
+        def saved(_):
+            self.app.refresh()
+            self.app.notice("Эталон закреплён для этой трассы и автомобиля.")
+
+        self.app.job(lambda db: db.pin_lap(sid, lid), saved)
+
+    def unpin(self):
+        s = self.one()
+        if s and self.app.db.unpin_lap(s["id"]):
+            self.app.refresh()
+            self.app.notice("Закрепление снято.")
+
+    def compare_pinned(self):
+        s = self.one()
+        if not s:
+            return
+        pinned = self.app.db.pinned_lap(s["car"], s["track"])
+        if not pinned:
+            self.app.notice("Сначала закрепите круг для этой машины и трассы.")
+            return
+        page = self.app.compare_page
+        page.clear_result()
+        token = page.token
+        page.state.setText("Сравнение с закреплённым кругом…")
+        self.app.go(2)
+
+        def ready(result):
+            if token == page.token:
+                page.open_result(result, channel="delta")
+
+        def failed(message):
+            if token == page.token:
+                page.state.setText(message)
+
+        self.app.job(lambda db: reference_comparison(db, s, pinned), ready, failed)
+
+    def lap_log(self):
+        s = self.one()
+        if not s:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Статус записи · заезд {s['id']}")
+        dialog.resize(740, 330)
+        lay = QVBoxLayout(dialog)
+        lay.addWidget(
+            label(
+                "Полные круги доступны для анализа. Неполные кадры остаются в записи.",
+                "muted",
+                True,
+            )
+        )
+        laps = table(["Круг", "Время GT7", "Статус"])
+        for lap in self.app.db.laps(s["id"]):
+            cells(laps, laps.rowCount(), [lap["number"], laptime(lap["ms"]), lap["note"]])
+            item = laps.item(laps.rowCount() - 1, 2)
+            item.setToolTip(lap["note"])
+        lay.addWidget(laps)
+        lay.addLayout(row(None, button("Закрыть", dialog.accept, "quiet")))
+        dialog.exec()
 
     def one(self):
         ids = self.ids()

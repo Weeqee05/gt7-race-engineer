@@ -5,6 +5,9 @@ import math
 from pathlib import Path
 from struct import pack_into
 from time import monotonic, sleep
+from types import SimpleNamespace
+
+from PySide6.QtCore import QPointF, Qt
 
 from .demo import RATE, TRACK, Demo
 from .engineer import Engineer
@@ -89,6 +92,55 @@ def exercise(qapp, w):
     w.map_page.channel.setCurrentIndex(2)
     w.map_page.sector.setCurrentIndex(2)
     require(w.map_page.coords is not None and len(w.map_page.coords) > 10, "Карта потерь пуста")
+    # Pin a slower imported lap; the user's faster lap must stay a separate result.
+    imported = next(row for row in w.db.sessions() if row["mode"] == "reference")
+    pinned = max(
+        (lap for lap in w.db.laps(imported["id"]) if lap["full"]), key=lambda lap: lap["ms"]
+    )
+    w.history.pin_lap(imported["id"], pinned["id"])
+    wait(lambda: w.home.overview.has_pin)
+    require(
+        w.home.overview.comparison.ref.lid == pinned["id"], "Главная подменила закреплённый круг"
+    )
+    require(w.home.delta.text().startswith("-"), "Более быстрый личный круг не показал выигрыш")
+    w.go(6)
+    w.history.rows.clearSelection()
+    own_row = next(
+        i
+        for i in range(w.history.rows.rowCount())
+        if w.history.rows.item(i, 0).data(Qt.ItemDataRole.UserRole) == s["id"]
+    )
+    w.history.rows.selectRow(own_row)
+    require(w.history.compare_pin_action.isEnabled(), "История не нашла эталон заезда")
+    w.history.compare_pin_action.click()
+    wait(lambda: w.compare_page.comp is not None)
+    comparison = w.compare_page.comp
+    require(
+        comparison.ref.lid == pinned["id"] and len(comparison.laps) == 2,
+        "Сравнение не сохранило закреплённый круг",
+    )
+    w.compare_page.open_map()
+    w.map_page.sector.setCurrentIndex(0)
+    qapp.processEvents()
+    index = len(w.map_page.coords) // 2
+    xy = w.map_page.coords[index]
+    point = w.map_page.graph.getViewBox().mapViewToScene(QPointF(*xy))
+    w.map_page.clicked(
+        SimpleNamespace(button=lambda: Qt.MouseButton.LeftButton, scenePos=lambda: point)
+    )
+    distance = w.compare_page.distance_cursor
+    require(
+        distance is not None and abs(distance - w.map_page.along[index]) < 0.1,
+        "Щелчок по карте не перенёс курсор графика",
+    )
+    require(len(w.map_page.markers.points()) == 2, "Карта не отметила оба круга")
+    require("Тормоз" in w.compare_page.cursor_readout.text(), "Курсор не показал значения педалей")
+    sid, position = w.compare_page.cursor_target(w.map_page.lap.currentIndex())
+    require(sid == s["id"] and position > 1, "Не найдена временная метка в записи пилота")
+    w.map_page.replay_point.click()
+    wait(lambda: w.rt.state()[0].paused and abs(w.rt.state()[0].playhead - position) < 0.05)
+    require(w.stack.currentIndex() == 3, "Просмотр точки переключил страницу карты")
+    w.stop()
     w.go(4)
     w.strategy.session.setCurrentIndex(w.strategy.session.findData(s["id"]))
     w.strategy.take()

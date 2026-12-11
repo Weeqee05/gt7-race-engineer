@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from .protocol import Frame, parse
+from .references import track_key
 
 SCHEMA = """
 CREATE TABLE sessions (
@@ -44,6 +45,19 @@ CREATE TABLE notes (
 PRAGMA user_version=1;
 """
 
+PIN_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS pinned_laps (
+    car INTEGER NOT NULL,
+    track TEXT NOT NULL,
+    lid INTEGER NOT NULL UNIQUE REFERENCES laps(id) ON DELETE CASCADE,
+    PRIMARY KEY (car, track)
+);
+PRAGMA user_version=2;
+COMMIT;
+"""
+
+
 SUMMARY = """
  SELECT s.*, COUNT(CASE WHEN l.full=1 THEN 1 END) AS laps,
  MIN(CASE WHEN l.full=1 THEN l.ms END) AS best,
@@ -65,7 +79,10 @@ class Archive:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
             self.db.executescript(SCHEMA)
-        elif version != 1:
+            version = 1
+        if version == 1:
+            self.db.executescript(PIN_SCHEMA)
+        elif version != 2:
             self.db.close()
             raise ValueError("Эта база создана другой версией приложения")
 
@@ -148,6 +165,50 @@ class Archive:
     def laps(self, sid):
         return self.db.execute("SELECT * FROM laps WHERE sid=? ORDER BY id", (sid,)).fetchall()
 
+    def pinned_lap(self, car, track):
+        return self.db.execute(
+            """SELECT laps.* FROM pinned_laps
+               JOIN laps ON pinned_laps.lid=laps.id
+               WHERE pinned_laps.car=? AND pinned_laps.track=?""",
+            (car, track_key(track)),
+        ).fetchone()
+
+    def pin_lap(self, sid, lid):
+        from .analysis import load_trace
+
+        session = self.session(sid)
+        lap = next((row for row in self.laps(sid) if row["id"] == lid and row["full"]), None)
+        if (
+            not session
+            or not session["closed"]
+            or session["mode"] not in ("live", "reference")
+            or lap is None
+        ):
+            raise ValueError("Закрепить можно только полный круг завершённого заезда.")
+        track = track_key(session["track"])
+        if not track:
+            raise ValueError("Сначала укажите название трассы у заезда.")
+        load_trace(self, session, lap)
+        with self.db:
+            saved = self.db.execute(
+                """INSERT INTO pinned_laps (car, track, lid)
+                   SELECT s.car, ?, l.id FROM sessions s JOIN laps l ON s.id=l.sid
+                   WHERE s.id=? AND s.closed=1 AND s.track=? AND l.id=? AND l.full=1
+                   ON CONFLICT(car, track) DO UPDATE SET lid=excluded.lid""",
+                (track, sid, session["track"], lid),
+            ).rowcount
+            if not saved:
+                raise ValueError("Заезд изменился во время закрепления. Выберите круг снова.")
+
+    def unpin_lap(self, sid):
+        with self.db:
+            return (
+                self.db.execute(
+                    "DELETE FROM pinned_laps WHERE lid IN (SELECT id FROM laps WHERE sid=?)", (sid,)
+                ).rowcount
+                > 0
+            )
+
     def frames(self, *, sid=None, lid=None, after=0.0, until=None):
         if (lid is None) == (sid is None):
             raise ValueError("Укажите одну сессию или один круг")
@@ -175,6 +236,10 @@ class Archive:
 
     def rename_track(self, sid, name):
         with self.db:
+            self.db.execute(
+                "DELETE FROM pinned_laps WHERE track<>? AND lid IN (SELECT id FROM laps WHERE sid=?)",
+                (track_key(name), sid),
+            )
             self.db.execute("UPDATE sessions SET track=? WHERE id=?", (name.strip(), sid))
 
     def backup(self, dest):

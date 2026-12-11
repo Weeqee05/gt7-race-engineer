@@ -324,6 +324,28 @@ class Window(QMainWindow):
         self.go(1)
         self.tick()
 
+    def seek_active_replay(self, sid, position):
+        player = self.rt.replay
+        if player and player.sid == sid and self.rt.state()[0].mode == "replay":
+            player.control(position=position, paused=True)
+            return True
+        return False
+
+    def play_comparison_point(self, sid, position):
+        state, _ = self.rt.state()
+        if state.mode in ("live", "leaderboard"):
+            self.notice("Остановите запись PS5 перед просмотром повтора.")
+            return
+        if self.seek_active_replay(sid, position):
+            return
+        session = self.db.session(sid)
+        if not session or not session["closed"]:
+            self.notice("Повтор доступен после завершения заезда.")
+            return
+        self.radio.pending.clear()
+        self.rt.start_replay(session, self.rates.currentData(), position=position, paused=True)
+        self.tick()
+
     def stop(self):
         self.rt.stop()
         self.radio.pending.clear()
@@ -364,6 +386,8 @@ class Window(QMainWindow):
                 self.map_page.render(trail, v.frame)
         self.clock.setText(strftime("%H:%M"))
         replay = v.mode == "replay"
+        if replay and page in (2, 3) and self.count % 3 == 0:
+            self.compare_page.follow_replay(v)
         recording_reference = v.mode == "leaderboard"
         self.badge.setText(
             "●   "
@@ -401,7 +425,7 @@ class Window(QMainWindow):
                 category, msg = self.rt.events.get_nowait()
             except Empty:
                 break
-            if category in ("error", "leaderboard_result"):
+            if category in ("error", "leaderboard_result", "recording_result"):
                 self.notice(msg)
             elif v.mode == "live":
                 self.radio.submit(category, msg)
