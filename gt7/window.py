@@ -27,6 +27,7 @@ from .home import Home
 from .leaderboard import parse_result
 from .local_voice import Radio
 from .progress_ui import Stats
+from .qualification_ui import QualificationPage
 from .runtime import Runtime
 from .settings import ASSETS
 from .setup_ui import SettingsPage
@@ -44,7 +45,9 @@ PAGES = (
     ("history", "История гонок"),
     ("stats", "Статистика"),
     ("settings", "Настройки"),
+    ("qualify", "Квалификация Sport"),
 )
+QUALIFICATION_PAGE = len(PAGES) - 1
 
 
 class Delivery(QObject):
@@ -94,9 +97,10 @@ class Window(QMainWindow):
         brand.addWidget(sub)
         left.addLayout(row(logo, brand, None))
         left.addSpacing(22)
-        self.nav = []
+        self.nav = [None] * len(PAGES)
         self.group = QButtonGroup(self)
-        for i, (key, title) in enumerate(PAGES):
+        for i in (0, 1, QUALIFICATION_PAGE, *range(2, QUALIFICATION_PAGE)):
+            key, title = PAGES[i]
             if i in (0, 5, 8):
                 if i:
                     left.addSpacing(12)
@@ -109,7 +113,7 @@ class Window(QMainWindow):
             nav.setIconSize(QSize(18, 18))
             nav.setMinimumHeight(35)
             self.group.addButton(nav, i)
-            self.nav.append(nav)
+            self.nav[i] = nav
             left.addWidget(nav)
         left.addStretch()
         self.disk = label("●   Локальное хранение", "small")
@@ -149,6 +153,7 @@ class Window(QMainWindow):
         self.history = History(self)
         self.stats = Stats(self)
         self.settings = SettingsPage(self)
+        self.qualification = QualificationPage(self)
         for page in (
             self.home,
             self.live,
@@ -159,6 +164,7 @@ class Window(QMainWindow):
             self.history,
             self.stats,
             self.settings,
+            self.qualification,
         ):
             scroller = QScrollArea()
             scroller.setWidgetResizable(True)
@@ -259,7 +265,10 @@ class Window(QMainWindow):
             callback(result)
 
     def refresh(self):
-        sessions = [s for s in self.db.sessions() if s["mode"] in ("live", "reference")]
+        sessions = [
+            s for s in self.db.sessions() if s["mode"] in ("live", "reference", "qualifying")
+        ]
+        self.qualification.refresh()
         self.session_cache = {s["id"]: s for s in sessions}
         for page in (
             self.home,
@@ -272,7 +281,11 @@ class Window(QMainWindow):
             page.refresh(
                 sessions
                 if page in (self.home, self.history, self.compare_page)
-                else [s for s in sessions if s["mode"] == "live"]
+                else [
+                    s
+                    for s in sessions
+                    if s["mode"] == "live" or (page is self.engineer and s["mode"] == "qualifying")
+                ]
             )
 
     def toggle_driving(self):
@@ -283,9 +296,12 @@ class Window(QMainWindow):
     def connect_ps5(self):
         self.capture("live")
 
-    def capture(self, mode):
+    def open_qualification(self):
+        self.go(QUALIFICATION_PAGE)
+
+    def capture(self, mode, *, event=None):
         self.radio.pending.clear()
-        self.rt.start(mode, self.cfg.values)
+        self.rt.start(mode, self.cfg.values, event=event)
         self.go(1)
         self.tick()
 
@@ -340,7 +356,7 @@ class Window(QMainWindow):
 
     def play_comparison_point(self, sid, position):
         state, _ = self.rt.state()
-        if state.mode in ("live", "leaderboard"):
+        if state.mode in ("live", "qualifying", "leaderboard"):
             self.notice("Остановите запись PS5 перед просмотром повтора.")
             return
         if self.seek_active_replay(sid, position):
@@ -405,11 +421,13 @@ class Window(QMainWindow):
                 else "Запись повтора PS5"
                 if recording_reference
                 else (d.host or "Ожидание PS5")
-                if v.mode == "live"
+                if v.mode in ("live", "qualifying")
                 else "Консоль отключена"
             )
         )
-        self.badge.setStyleSheet(f"color:{MINT if v.mode == 'live' and d.host else MUTED}")
+        self.badge.setStyleSheet(
+            f"color:{MINT if v.mode in ('live', 'qualifying') and d.host else MUTED}"
+        )
         self.transport.setVisible(v.mode != "idle")
         source = self.session_cache.get(v.sid)
         self.source_title.setText(
@@ -417,6 +435,8 @@ class Window(QMainWindow):
             if replay
             else "ЭТАЛОН · ЗАПИСЬ"
             if recording_reference
+            else "PS5 · КВАЛИФИКАЦИЯ"
+            if v.mode == "qualifying"
             else "PS5 · LIVE"
         )
         self.stream_text.setVisible(not replay)
@@ -435,9 +455,9 @@ class Window(QMainWindow):
                 break
             if category in ("error", "leaderboard_result", "recording_result"):
                 self.notice(msg)
-            elif v.mode == "live":
+            elif v.mode in ("live", "qualifying"):
                 self.radio.submit(category, msg)
-        if v.mode == "live":
+        if v.mode in ("live", "qualifying"):
             self.radio.tick()
         else:
             self.radio.pending.clear()

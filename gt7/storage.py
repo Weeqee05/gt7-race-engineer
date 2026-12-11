@@ -11,6 +11,7 @@ import tempfile
 import zlib
 from contextlib import closing, nullcontext
 from dataclasses import fields
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,29 @@ COMMIT;
 """
 
 
+QUALIFYING_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS qualifying_events (
+    id INTEGER PRIMARY KEY,
+    week TEXT NOT NULL,
+    slot TEXT NOT NULL CHECK(slot IN ('A','B','C')),
+    track TEXT NOT NULL,
+    manual_ms INTEGER,
+    UNIQUE(week, slot)
+);
+CREATE TABLE IF NOT EXISTS qualifying_sessions (
+    sid INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL REFERENCES qualifying_events(id)
+);
+CREATE INDEX IF NOT EXISTS qualifying_by_event ON qualifying_sessions(event_id);
+CREATE TABLE IF NOT EXISTS qualifying_laps (
+    lid INTEGER PRIMARY KEY REFERENCES laps(id) ON DELETE CASCADE
+);
+PRAGMA user_version=3;
+COMMIT;
+"""
+
+
 SUMMARY = """
  SELECT s.*, COUNT(CASE WHEN l.full=1 THEN 1 END) AS laps,
  MIN(CASE WHEN l.full=1 THEN l.ms END) AS best,
@@ -82,7 +106,10 @@ class Archive:
             version = 1
         if version == 1:
             self.db.executescript(PIN_SCHEMA)
-        elif version != 2:
+            version = 2
+        if version == 2:
+            self.db.executescript(QUALIFYING_SCHEMA)
+        elif version != 3:
             self.db.close()
             raise ValueError("Эта база создана другой версией приложения")
 
@@ -98,12 +125,82 @@ class Archive:
                 duration=COALESCE((SELECT MAX(last) FROM blocks WHERE sid=sessions.id),0)
                 WHERE closed=0""")
 
-    def begin(self, mode, track, car, wall):
+    def begin(self, mode, track, car, wall, *, event_id=None):
         with nullcontext() if self._batch else self.db:
-            return self.db.execute(
+            sid = self.db.execute(
                 "INSERT INTO sessions(started,mode,track,car) VALUES(?,?,?,?)",
                 (wall, mode, track, car),
             ).lastrowid
+            if event_id is not None:
+                self.db.execute(
+                    "INSERT INTO qualifying_sessions(sid,event_id) VALUES (?,?)", (sid, event_id)
+                )
+            return sid
+
+    def qualifying_event(self, week, slot):
+        return self.db.execute(
+            "SELECT * FROM qualifying_events WHERE week=? AND slot=?", (week, slot)
+        ).fetchone()
+
+    def open_qualifying_event(self, week, slot, track):
+        date.fromisoformat(week)
+        if slot not in ("A", "B", "C") or not track.strip():
+            raise ValueError("Выберите гонку A, B или C и укажите трассу.")
+        track = track.strip()[:100]
+        with self.db:
+            self.db.execute(
+                """INSERT INTO qualifying_events(week,slot,track) VALUES(?,?,?)
+                   ON CONFLICT(week,slot) DO NOTHING""",
+                (week, slot, track),
+            )
+            event = self.qualifying_event(week, slot)
+            if track_key(event["track"]) != track_key(track):
+                raise ValueError(
+                    f"На эту неделю за гонкой {slot} закреплена трасса «{event['track']}». "
+                    "Проверьте дату начала или букву гонки."
+                )
+        return event
+
+    def qualifying_event_for_session(self, sid):
+        return self.db.execute(
+            """SELECT e.* FROM qualifying_events e JOIN qualifying_sessions qs ON qs.event_id=e.id
+               WHERE qs.sid=?""",
+            (sid,),
+        ).fetchone()
+
+    def set_qualifying_time(self, event_id, ms):
+        if ms is not None and not 10000 <= ms <= 30 * 60 * 1000:
+            raise ValueError("Время должно быть от 0:10.000 до 30:00.000.")
+        with self.db:
+            self.db.execute("UPDATE qualifying_events SET manual_ms=? WHERE id=?", (ms, event_id))
+
+    def confirm_qualifying_lap(self, sid, lid):
+        with self.db:
+            self.db.execute(
+                """INSERT OR IGNORE INTO qualifying_laps(lid)
+                   SELECT l.id FROM laps l JOIN qualifying_sessions qs ON l.sid=qs.sid
+                   WHERE l.id=? AND l.sid=? AND l.full=1 AND l.ms>0""",
+                (lid, sid),
+            )
+
+    def best_qualifying_lap(self, event_id, car=None):
+        return self.db.execute(
+            """SELECT l.*, s.car FROM qualifying_laps q JOIN laps l ON l.id=q.lid
+               JOIN sessions s ON s.id=l.sid JOIN qualifying_sessions qs ON qs.sid=l.sid
+               WHERE qs.event_id=? AND (? IS NULL OR s.car=?)
+               ORDER BY l.ms, l.id LIMIT 1""",
+            (event_id, car, car),
+        ).fetchone()
+
+    def qualifying_runs(self, event_id):
+        return self.db.execute(
+            """SELECT s.id, s.started, s.car, COUNT(CASE WHEN l.full=1 THEN 1 END) AS laps,
+                      MIN(CASE WHEN q.lid IS NOT NULL THEN l.ms END) AS best
+               FROM qualifying_sessions qs JOIN sessions s ON s.id=qs.sid
+               LEFT JOIN laps l ON l.sid=s.id LEFT JOIN qualifying_laps q ON q.lid=l.id
+               WHERE qs.event_id=? GROUP BY s.id ORDER BY s.id DESC""",
+            (event_id,),
+        ).fetchall()
 
     def start_lap(self, sid, number, t):
         with nullcontext() if self._batch else self.db:
@@ -181,7 +278,7 @@ class Archive:
         if (
             not session
             or not session["closed"]
-            or session["mode"] not in ("live", "reference")
+            or session["mode"] not in ("live", "qualifying", "reference")
             or lap is None
         ):
             raise ValueError("Закрепить можно только полный круг завершённого заезда.")
@@ -235,6 +332,10 @@ class Archive:
                 raise ValueError("Сначала завершите запись сессии")
 
     def rename_track(self, sid, name):
+        if self.qualifying_event_for_session(sid):
+            raise ValueError(
+                "Трасса квалификации задана событием. Измените выбор недели или гонки."
+            )
         with self.db:
             self.db.execute(
                 "DELETE FROM pinned_laps WHERE track<>? AND lid IN (SELECT id FROM laps WHERE sid=?)",
@@ -322,7 +423,7 @@ class Archive:
         try:
             data = json.loads(content)
             session, frames = data["session"], data["frames"]
-            if data["version"] != 1 or session["mode"] not in ("live", "reference"):
+            if data["version"] != 1 or session["mode"] not in ("live", "qualifying", "reference"):
                 raise ValueError
             track, started = session["track"], session["started"]
             if (

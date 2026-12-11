@@ -7,10 +7,11 @@ from .protocol import Frame
 
 
 class Recorder:
-    def __init__(self, archive, mode, track="", on_lap=None, on_end=None):
+    def __init__(self, archive, mode, track="", on_lap=None, on_end=None, *, event_id=None):
         self.db = archive
         self.mode = mode
         self.track = track.strip()
+        self.event_id = event_id
         self.on_lap = on_lap
         self.on_end = on_end
         self.sid = None
@@ -65,7 +66,9 @@ class Recorder:
             if not sample.active:
                 return sample
             self.origin = sample.t
-            self.sid = self.db.begin(self.mode, self.track, sample.car, time())
+            self.sid = self.db.begin(
+                self.mode, self.track, sample.car, time(), event_id=self.event_id
+            )
             self.prev = None
         f = replace(sample, t=max(0.0, sample.t - self.origin))
         if self.prev is None:
@@ -106,7 +109,15 @@ class Recorder:
                     self.invalidate("Время записи не совпало со временем GT7")
                 full = self.clean
                 burn = self.start_fuel - f.fuel
-                fuel = burn if full and not self.refuel and f.tank > 0 and burn > 0.005 else None
+                fuel = (
+                    burn
+                    if self.mode != "qualifying"
+                    and full
+                    and not self.refuel
+                    and f.tank > 0
+                    and burn > 0.005
+                    else None
+                )
                 old_lid = self.lid
                 self.flush()
                 observed_ms = f.last_ms if sequential and f.last_ms > 0 else None

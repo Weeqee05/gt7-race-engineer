@@ -51,7 +51,7 @@ class History(Page):
         self.find.setPlaceholderText("Поиск по трассе, автомобилю, дате или номеру…")
         self.find.setClearButtonEnabled(True)
         self.mode = QComboBox()
-        self.mode.addItems(["Все записи", "Мои заезды", "Эталоны"])
+        self.mode.addItems(["Все записи", "Мои заезды", "Эталоны", "Квалификация"])
         self.body.addLayout(row(self.find, self.mode))
         self.rows = table(
             [
@@ -124,14 +124,18 @@ class History(Page):
         self.rows.setSortingEnabled(False)
         self.rows.setRowCount(0)
         query = self.find.text().strip().casefold()
-        mode = (None, "live", "reference")[self.mode.currentIndex()]
+        mode = (None, "live", "reference", "qualifying")[self.mode.currentIndex()]
         for s in self.records:
             if mode and s["mode"] != mode:
                 continue
+            mode_label = s["reason"] if s["mode"] == "reference" else "PS5"
+            if s["mode"] == "qualifying":
+                event = self.app.db.qualifying_event_for_session(s["id"])
+                mode_label = f"Квалификация {event['slot']}" if event else "Квалификация"
             vals = [
                 s["id"],
                 stamp(s["started"]),
-                s["reason"] if s["mode"] == "reference" else "PS5",
+                mode_label,
                 s["track"] or "Без названия",
                 car_name(s["car"]),
                 s["laps"],
@@ -165,7 +169,9 @@ class History(Page):
         self.pin_action.setEnabled(bool(s and s["closed"] and s["best"]))
         is_pinned = bool(pinned and pinned["sid"] == s["id"])
         self.unpin_action.setEnabled(is_pinned)
-        self.compare_pin_action.setEnabled(bool(pinned and s["mode"] == "live" and s["best"]))
+        self.compare_pin_action.setEnabled(
+            bool(pinned and s["mode"] in ("live", "qualifying") and s["best"])
+        )
         self.lap_log_action.setEnabled(s is not None)
         if s:
             burn = f"{s['burn']:.2f} л/круг" if s["burn"] else "—"
@@ -354,6 +360,9 @@ class History(Page):
     def rename(self):
         s = self.one()
         if s:
+            if s["mode"] == "qualifying":
+                self.app.notice("Трасса квалификации привязана к недельному событию.")
+                return
             name, ok = QInputDialog.getText(
                 self, "Название трассы", "Название для этого заезда", text=s["track"]
             )

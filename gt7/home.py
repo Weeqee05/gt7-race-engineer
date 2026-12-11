@@ -21,6 +21,7 @@ class Home(Page):
         self.overview = Overview()
         self.connect = button("Подключить PS5", app.connect_ps5, "primary")
         self.record_replay = button("Записать повтор PS5", app.record_leaderboard, "quiet")
+        self.head.addWidget(button("Квалификация", app.open_qualification, "quiet"))
         self.head.addWidget(self.record_replay)
         self.head.addWidget(self.connect)
 
@@ -136,7 +137,7 @@ class Home(Page):
         self.render(state, diag, trail)
 
     def render(self, v, d, trail):
-        recording = v.mode in ("live", "leaderboard")
+        recording = v.mode in ("live", "qualifying", "leaderboard")
         frame = v.frame if recording or v.mode == "replay" else None
         record = self.record
         self.record_replay.setEnabled(v.mode == "idle")
@@ -161,6 +162,7 @@ class Home(Page):
                 {
                     "live": "ТЕКУЩИЙ ЗАЕЗД",
                     "leaderboard": "ЗАПИСЬ ЭТАЛОНА",
+                    "qualifying": "КВАЛИФИКАЦИЯ SPORT",
                     "replay": "ВОСПРОИЗВЕДЕНИЕ",
                 }.get(v.mode, "ТЕЛЕМЕТРИЯ")
             )

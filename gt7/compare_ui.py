@@ -23,7 +23,11 @@ from .widgets import (
 
 
 def session_title(s):
-    mode = s["reason"] if s["mode"] == "reference" else "PS5"
+    mode = (
+        s["reason"]
+        if s["mode"] == "reference"
+        else ("Квалификация" if s["mode"] == "qualifying" else "PS5")
+    )
     return f"№ {s['id']}  ·  {mode}  ·  {s['track'] or 'Без названия'}  ·  {car_name(s['car'])}"
 
 
@@ -147,7 +151,7 @@ class ComparePage(Page):
             full = [l for l in self.app.db.laps(sid) if l["full"]]
             for l in full:
                 key = (sid, l["id"])
-                source = "Эталон" if s["mode"] == "reference" else "PS5"
+                source = {"reference": "Эталон", "qualifying": "Квалификация"}.get(s["mode"], "PS5")
                 text = f"{source}  ·  Заезд {sid}  ·  Круг {l['number']}     {laptime(l['ms'])}"
                 item = QListWidgetItem(text)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)

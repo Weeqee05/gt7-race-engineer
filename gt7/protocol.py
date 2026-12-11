@@ -50,6 +50,8 @@ class Frame:
     wheels: tuple
     suspension: tuple
     steering: float | None
+    race_position: int = -1
+    race_size: int = -1
 
     @property
     def active(self):
@@ -68,6 +70,7 @@ def parse(raw: bytes, t: float) -> Frame:
     fuel, tank, speed = struct.unpack_from("<3f", raw, 0x44)
     tyres = struct.unpack_from("<4f", raw, 0x60)
     seq, lap, total, best, last = struct.unpack_from("<Ihhii", raw, 0x70)
+    race_position, race_size = struct.unpack_from("<hh", raw, 0x84)
     shift, limit = struct.unpack_from("<HH", raw, 0x88)
     (flags,) = struct.unpack_from("<H", raw, 0x8E)
     gear, gas, brake = raw[0x90:0x93]
@@ -110,6 +113,8 @@ def parse(raw: bytes, t: float) -> Frame:
         wheels,
         tuple(v * 1000 for v in springs),
         steer,
+        race_position,
+        race_size,
     )
 
 

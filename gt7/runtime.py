@@ -15,6 +15,7 @@ from .analysis import live_delta, load_trace
 from .engineer import Engineer
 from .leaderboard import FlyingLap
 from .network import Diagnostics, Receiver
+from .qualification import QualificationCandidate, race_detected, weekly_result
 from .recording import Recorder
 from .storage import Archive
 
@@ -31,6 +32,9 @@ class View:
     elapsed: float | None = None
     delta: float | None = None
     pinned_delta: bool = False
+    weekly_delta: bool = False
+    qualifier: bool = False
+    qualifying_ms: int | None = None
     lap_issue: str = ""
     distance: float = 0
     dropped: int = 0
@@ -121,13 +125,16 @@ class Runtime:
         self.events.put(("error", msg))
         self.stop_event.set()
 
-    def start(self, mode, settings):
-        if mode != "live":
-            raise ValueError("Неизвестный режим")
+    def start(self, mode, settings, *, event=None):
+        if mode not in ("live", "qualifying") or (mode == "qualifying") != (event is not None):
+            raise ValueError("Неизвестный режим или не выбрано событие квалификации.")
         options = dict(settings)
-        track = options["track"]
-        self._new("live", "Ожидание ответа PS5", track)
-        self.worker = Thread(target=self._capture, args=(track, options), name="gt7-recorder")
+        track = event["track"] if event is not None else options["track"]
+        self._new(mode, "Ожидание ответа PS5", track)
+        self.update(qualifier=event is not None)
+        self.worker = Thread(
+            target=self._capture, args=(mode, track, options, event), name="gt7-recorder"
+        )
         self.worker.start()
 
     def start_leaderboard(self, settings, driver, result_ms):
@@ -186,7 +193,7 @@ class Runtime:
             self.events.put(("leaderboard_result", status))
             self.changed()
 
-    def _capture(self, track, opt):
+    def _capture(self, mode, track, opt, event):
         queue = Queue(maxsize=4096)
         done = Event()
 
@@ -200,12 +207,25 @@ class Runtime:
 
         source = None
         archived = False
+        wrong_mode = False
+        race_blocked = False
+        qualifying = event is not None
+        candidate = QualificationCandidate()
         try:
             with closing(Archive(self.folder)) as db:
-                coach = Engineer(db, lambda category, msg: self.events.put((category, msg)))
+                event_id = event["id"] if qualifying else None
+                if qualifying:
+                    self.update(qualifying_ms=weekly_result(db, event).ms)
+                coach = Engineer(
+                    db,
+                    lambda category, msg: self.events.put((category, msg)),
+                    manage_consumables=not qualifying,
+                )
                 coach.threshold = opt["tyre_limit"]
 
                 def on_lap(sid, lid, f):
+                    if qualifying:
+                        candidate.completed(sid, lid, f)
                     coach.complete_lap(sid, lid, f)
                     self.changed()
 
@@ -213,11 +233,12 @@ class Runtime:
                     coach.finish(sid)
                     self.changed()
 
-                rec = Recorder(db, "live", track, on_lap, on_end)
+                rec = Recorder(db, mode, track, on_lap, on_end, event_id=event_id)
                 source = Thread(target=receive, name="gt7-source")
                 source.start()
                 last_view = 0.0
                 pinned_trace = None
+                week_trace = None
                 try:
                     while not done.is_set() or not queue.empty():
                         try:
@@ -233,15 +254,39 @@ class Runtime:
                                 elapsed=None,
                                 delta=None,
                                 pinned_delta=False,
+                                weekly_delta=False,
                                 lap_issue="",
                                 distance=0,
                             )
                             continue
                         # The source attaches overflow to its next accepted packet.
                         packet, overflow = item if isinstance(item, tuple) else (item, False)
+                        if qualifying and not race_blocked and race_detected(packet):
+                            wrong_mode = race_blocked = True
+                            rec.finish("Началась гонка с соперниками")
+                            with self.lock:
+                                self._clear_charts()
+                            self.update(
+                                frame=None,
+                                elapsed=None,
+                                delta=None,
+                                pinned_delta=False,
+                                weekly_delta=False,
+                                distance=0,
+                                lap_issue="Откройте квалификацию в GT7. Обнаружена гонка с соперниками.",
+                            )
+                        if race_blocked:
+                            # GT7 can unset positions after the start without ending the race.
+                            left_track = packet.flags & 4 or (
+                                not packet.flags & 2 and (not packet.flags & 1 or packet.lap <= 0)
+                            )
+                            if not left_track:
+                                continue
+                            race_blocked = False
                         previous_sid = rec.sid
                         if (
-                            rec.sid is None
+                            not qualifying
+                            and rec.sid is None
                             and packet.total_laps > 0
                             and packet.lap > packet.total_laps
                         ):
@@ -249,6 +294,18 @@ class Runtime:
                         f = rec.feed(packet, dropped=overflow)
                         if rec.sid != previous_sid:
                             pinned_trace = self._pinned_trace(db, track, f.car) if rec.sid else None
+                            week_trace = (
+                                self._weekly_trace(db, event_id, f.car)
+                                if qualifying and rec.sid
+                                else None
+                            )
+                        if qualifying:
+                            confirmed = candidate.acknowledge(rec.sid, f)
+                            if confirmed is not None:
+                                db.confirm_qualifying_lap(rec.sid, confirmed)
+                                self.update(qualifying_ms=weekly_result(db, event).ms)
+                                week_trace = self._weekly_trace(db, event_id, f.car)
+                                self.changed()
                         if rec.sid is not None:
                             coach.observe(rec.sid, f)
                         if previous_sid != rec.sid:
@@ -256,13 +313,18 @@ class Runtime:
                             with self.lock:
                                 self._clear_charts()
                             last_view = 0
-                        if rec.sid and f.total_laps > 0 and f.lap > f.total_laps:
+                        if not qualifying and rec.sid and f.total_laps > 0 and f.lap > f.total_laps:
                             rec.finish("Финиш гонки")
                         now = monotonic()
                         if now - last_view >= 1 / 30 or done.is_set():
                             last_view = now
                             delta = (
-                                live_delta(pinned_trace or coach.ref, f, rec.distance, rec.elapsed)
+                                live_delta(
+                                    pinned_trace or week_trace or coach.ref,
+                                    f,
+                                    rec.distance,
+                                    rec.elapsed,
+                                )
                                 if rec.lid and rec.clean
                                 else None
                             )
@@ -272,6 +334,7 @@ class Runtime:
                                 elapsed=rec.elapsed,
                                 delta=delta,
                                 pinned_delta=pinned_trace is not None,
+                                weekly_delta=pinned_trace is None and week_trace is not None,
                                 lap_issue=rec.issue if rec.sid and rec.issue else "",
                                 distance=rec.distance,
                             )
@@ -291,7 +354,9 @@ class Runtime:
                 status = "Ошибка"
             elif not archived:
                 _, diag = self.state()
-                if diag.received:
+                if wrong_mode:
+                    status = "Обнаружена гонка с соперниками. Запустите именно квалификацию GT7."
+                elif diag.received:
                     status = "Пакеты получены, но активный заезд GT7 не обнаружен."
                 elif diag.invalid:
                     status = (
@@ -302,6 +367,16 @@ class Runtime:
                 self.events.put(("recording_result", status))
             self.update(mode="idle", status=status)
             self.changed()
+
+    @staticmethod
+    def _weekly_trace(db, event_id, car):
+        lap = db.best_qualifying_lap(event_id, car)
+        if lap:
+            try:
+                return load_trace(db, db.session(lap["sid"]), lap)
+            except ValueError as exc:
+                log.info("Круг недели недоступен для сравнения: %s", exc)
+        return None
 
     @staticmethod
     def _pinned_trace(db, track, car):
@@ -344,6 +419,7 @@ class Runtime:
         if not session["closed"]:
             raise ValueError("Завершите запись перед повтором")
         self._new("replay", "Воспроизведение", session["track"], session["id"])
+        self.update(qualifier=session["mode"] == "qualifying")
         self.replay = Player(self, session, speed)
         self.replay.control(position=position, paused=paused)
         self.worker = Thread(target=self.replay.run, name="gt7-replay")

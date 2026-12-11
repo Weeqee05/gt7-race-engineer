@@ -16,6 +16,7 @@ from .network import Diagnostics
 from .protocol import parse
 from .recording import Recorder
 from .runtime import View
+from .window import PAGES, QUALIFICATION_PAGE
 
 
 def exercise(qapp, w):
@@ -194,7 +195,32 @@ def exercise(qapp, w):
     w.rt.replay.control(paused=True, position=10)
     wait(lambda: w.rt.state()[0].paused and abs(w.rt.state()[0].playhead - 10) < 0.1)
     w.stop()
-    for i in range(9):
+    w.open_qualification()
+    require(w.stack.currentIndex() == QUALIFICATION_PAGE, "Раздел квалификации не открылся")
+    q = w.qualification
+    q.slot.setCurrentText("B")
+    q.track.setText(TRACK)
+    q.official.setText("1:30.500")
+    q.save.click()
+    require(q.best.value.text() == "1:30.500", "Ручной результат гонки B не отображается")
+    q.slot.setCurrentText("A")
+    require(q.best.value.text() == "—", "Результат гонки B появился в гонке A")
+    q.slot.setCurrentText("B")
+    require(q.best.value.text() == "1:30.500", "Результат гонки B потерян при смене события")
+    qualifier = replace(live, mode="qualifying", qualifier=True, qualifying_ms=90500)
+    w.live.render(qualifier, Diagnostics(host="127.0.0.1"), [], None)
+    require(
+        w.live.fuel.isHidden()
+        and not w.live.week_best.isHidden()
+        and w.live.week_best.value.text() == "1:30.500"
+        and "баку" not in w.live.warning.text()
+        and "шин" not in w.live.warning.text(),
+        "Приборы квалификации показывают неверные показатели",
+    )
+    require(w.live.wheels.item(0, 1).text() == "140.0", "Не показана температура шины")
+    panel.render(qualifier, Diagnostics(host="127.0.0.1"), 95)
+    require(panel.alert.text() == "Переключите передачу", "Неверное предупреждение в квалификации")
+    for i in range(len(PAGES)):
         w.go(i)
         w.tick()
         qapp.processEvents()

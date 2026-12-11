@@ -7,9 +7,10 @@ from .analysis import compare, laptime, load_trace
 class Engineer:
     """Analyse the newest lap against the previous fastest, keeping one reference in memory."""
 
-    def __init__(self, db, emit):
+    def __init__(self, db, emit, *, manage_consumables=True):
         self.db = db
         self.emit = emit
+        self.manage_consumables = manage_consumables
         self.ref = None
         self.last_advice = []
         self.comparisons = 0
@@ -25,6 +26,8 @@ class Engineer:
         self.emit(category, msg)
 
     def observe(self, sid, f):
+        if not self.manage_consumables:
+            return
         if (
             self.threshold
             and f.active
@@ -68,7 +71,7 @@ class Engineer:
             )
         self.say(sid, f.t, "pace", result)
         burns = [r["fuel"] for r in rows if r["fuel"]]
-        if burns and f.tank > 0:
+        if self.manage_consumables and burns and f.tank > 0:
             self.burn = statistics.mean(burns)
             self.pace = statistics.mean(r["ms"] / 1000 for r in rows)
             left = f.fuel / self.burn

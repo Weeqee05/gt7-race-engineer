@@ -52,7 +52,7 @@ class Trace:
 
     @property
     def label(self):
-        mode = "Эталон" if self.mode == "reference" else "PS5"
+        mode = {"reference": "Эталон", "qualifying": "Квалификация"}.get(self.mode, "PS5")
         return f"{mode} · заезд {self.session} · круг {self.number}"
 
 
@@ -163,7 +163,9 @@ def live_delta(ref, frame, distance, elapsed):
 def align(ref, lap):
     if (
         ref.car != lap.car
-        or (ref.mode != lap.mode and {ref.mode, lap.mode} != {"live", "reference"})
+        or (
+            ref.mode != lap.mode and not {ref.mode, lap.mode} <= {"live", "reference", "qualifying"}
+        )
         or (ref.track and lap.track and track_key(ref.track) != track_key(lap.track))
     ):
         raise ValueError("Выберите один режим, автомобиль и трассу")

@@ -49,15 +49,15 @@ class ShiftLights(QWidget):
             p.drawRoundedRect(QRectF(i * pitch, 2, max(1, pitch - 3), 10), 2, 2)
 
 
-def telemetry_alerts(frame, tyre_limit, lap_issue):
+def telemetry_alerts(frame, tyre_limit, lap_issue, *, qualifier=False):
     alerts = []
     if frame.flags & 4:
         alerts.append("GT7 загружает трассу")
     if frame.flags & 2:
         alerts.append("Игра на паузе")
-    if frame.tank > 0 and frame.fuel / frame.tank < 0.06:
+    if not qualifier and frame.tank > 0 and frame.fuel / frame.tank < 0.06:
         alerts.append("В баке меньше 6 % топлива")
-    if tyre_limit and max(frame.tyres) >= tyre_limit:
+    if not qualifier and tyre_limit and max(frame.tyres) >= tyre_limit:
         alerts.append(f"Температура шин выше заданных {tyre_limit} °C")
     if lap_issue:
         alerts.append(lap_issue)
@@ -67,7 +67,11 @@ def telemetry_alerts(frame, tyre_limit, lap_issue):
 
 
 def delta_caption(view):
-    return "К закреплённому эталону" if view.pinned_delta else "К лучшему кругу заезда"
+    if view.pinned_delta:
+        return "К закреплённому эталону"
+    if view.weekly_delta:
+        return "К записанному кругу недели"
+    return "К лучшему кругу заезда"
 
 
 class DrivingDisplay(QWidget):
@@ -100,7 +104,7 @@ class DrivingDisplay(QWidget):
 
     def render(self, view, diagnostics, tyre_limit):
         frame = view.frame if view.mode != "idle" else None
-        connected = view.mode not in ("live", "leaderboard") or bool(diagnostics.host)
+        connected = view.mode not in ("live", "qualifying", "leaderboard") or bool(diagnostics.host)
         available = frame is not None and connected
         elapsed = view.elapsed if available else None
         difference = view.delta if available else None
@@ -111,7 +115,7 @@ class DrivingDisplay(QWidget):
         self.baseline.setText(delta_caption(view))
         if available:
             laps = f"Круг {frame.lap}" if frame.lap > 0 else "Круг"
-            if frame.total_laps >= frame.lap > 0:
+            if not view.qualifier and frame.total_laps >= frame.lap > 0:
                 laps += f" из {frame.total_laps}"
             if frame.clock_ms is None and elapsed is not None:
                 laps += " · время по записи"
@@ -120,14 +124,14 @@ class DrivingDisplay(QWidget):
             self.lap.setText("Ожидание данных" if view.mode != "idle" else "Заезд не записывается")
 
         if not available:
-            message, color = view.status, MUTED
+            message, color = view.lap_issue or view.status, MUTED
         elif view.paused and view.mode == "replay":
             message, color = "Воспроизведение на паузе", MUTED
         else:
-            alerts = telemetry_alerts(frame, tyre_limit, view.lap_issue)
+            alerts = telemetry_alerts(frame, tyre_limit, view.lap_issue, qualifier=view.qualifier)
             if alerts:
                 message, color = alerts[0], ACCENT
-            elif view.mode == "live" and not frame.active:
+            elif view.mode in ("live", "qualifying") and not frame.active:
                 message, color = "Ожидание выезда на трассу", MUTED
             else:
                 message, color = "Телеметрия в норме", MINT
@@ -175,8 +179,10 @@ class Cockpit(Page):
         full_layout.addWidget(power)
         self.lap = Metric("Текущий круг", "Время круга")
         self.best = Metric("Лучший круг", "По таймеру игры")
+        self.week_best = Metric("Время недели", "Квалификация · локально")
+        self.week_best.hide()
         self.fuel = Metric("Топливо", "Остаток в баке")
-        full_layout.addLayout(row(self.lap, self.best, self.fuel))
+        full_layout.addLayout(row(self.lap, self.best, self.fuel, self.week_best))
         wheels, lay = card("Колёса и подвеска")
         self.wheels = table(["Колесо", "Шина, °C", "Вращение, рад/с", "Подвеска, мм"])
         for i, k in enumerate(
@@ -224,8 +230,11 @@ class Cockpit(Page):
         )
         self.delta.detail.setText(delta_caption(v))
         f = v.frame
+        self.fuel.setVisible(not v.qualifier)
+        self.week_best.setVisible(v.qualifier and v.mode == "qualifying")
+        self.week_best.value.setText(laptime(v.qualifying_ms))
         if f is None:
-            self.warning.setText(v.status)
+            self.warning.setText(v.lap_issue or v.status)
             for m in (self.speed, self.gear, self.rpm, self.delta, self.lap, self.best, self.fuel):
                 m.value.setText("—")
             self.throttle.setValue(0)
@@ -238,7 +247,7 @@ class Cockpit(Page):
             self.gas_line.clear()
             self.brake_line.clear()
             return
-        alerts = telemetry_alerts(f, tyre_limit, v.lap_issue)
+        alerts = telemetry_alerts(f, tyre_limit, v.lap_issue, qualifier=v.qualifier)
         self.warning.setText("   /   ".join(alerts) or v.status)
         self.speed.value.setText(f"{f.kmh:.0f}")
         self.gear.value.setText("R" if f.gear == 0 else "—" if f.gear == 15 else str(f.gear))
@@ -249,7 +258,8 @@ class Cockpit(Page):
         self.brake.setValue(round(f.brake))
         self.lap.value.setText(laptime(v.elapsed * 1000 if v.elapsed is not None else None))
         self.lap.detail.setText(
-            f"Круг {f.lap} / {f.total_laps if f.total_laps > 0 else '—'}"
+            f"Круг {f.lap}"
+            + (f" / {f.total_laps}" if not v.qualifier and f.total_laps > 0 else "")
             + (" · оценка" if f.clock_ms is None and v.elapsed is not None else "")
         )
         self.best.value.setText(laptime(f.best_ms))
