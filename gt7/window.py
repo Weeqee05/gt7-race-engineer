@@ -20,12 +20,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .archive_ui import CoachPage, History, Stats, duration
+from .archive_ui import CoachPage, History, duration
 from .cockpit import Cockpit
 from .compare_ui import ComparePage, MapPage
 from .home import Home
 from .leaderboard import parse_result
 from .local_voice import Radio
+from .progress_ui import Stats
 from .runtime import Runtime
 from .settings import ASSETS
 from .setup_ui import SettingsPage
@@ -146,7 +147,7 @@ class Window(QMainWindow):
         self.strategy = StrategyPage(self)
         self.engineer = CoachPage(self)
         self.history = History(self)
-        self.stats = Stats()
+        self.stats = Stats(self)
         self.settings = SettingsPage(self)
         for page in (
             self.home,
@@ -198,6 +199,7 @@ class Window(QMainWindow):
         self.transport.hide()
         right.addWidget(self.transport)
         self.shortcuts = [
+            QShortcut(QKeySequence("F2"), self, activated=self.toggle_driving),
             QShortcut(QKeySequence("F11"), self, activated=self.fullscreen),
             QShortcut(QKeySequence("Esc"), self, activated=self.exit_fullscreen),
         ]
@@ -272,6 +274,11 @@ class Window(QMainWindow):
                 if page in (self.home, self.history, self.compare_page)
                 else [s for s in sessions if s["mode"] == "live"]
             )
+
+    def toggle_driving(self):
+        enabled = self.stack.currentIndex() != 1 or not self.live.driving
+        self.go(1)
+        self.live.set_driving(enabled)
 
     def connect_ps5(self):
         self.capture("live")
@@ -376,12 +383,13 @@ class Window(QMainWindow):
             self.refresh()
         self.count += 1
         page = self.stack.currentIndex()
-        if page == 1 or (page in (0, 3) and self.count % 6 == 1):
-            trail, series = self.rt.charts()
+        if page == 1:
+            series = [] if self.live.driving else self.rt.charts()[1]
+            self.live.render(v, d, series, self.session_cache.get(v.sid))
+        elif page in (0, 3) and self.count % 6 == 1:
+            trail, _ = self.rt.charts()
             if page == 0:
                 self.home.render(v, d, trail)
-            elif page == 1:
-                self.live.render(v, d, series, self.session_cache.get(v.sid))
             else:
                 self.map_page.render(trail, v.frame)
         self.clock.setText(strftime("%H:%M"))
@@ -439,6 +447,7 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         self.exiting = True
         self.timer.stop()
+        self.stats.cancelled.set()
         self.rt.stop()
         if self.radio.engine:
             self.radio.engine.stop()

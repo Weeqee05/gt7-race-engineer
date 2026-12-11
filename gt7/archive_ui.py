@@ -1,7 +1,5 @@
-from collections import defaultdict
 from pathlib import Path
 
-import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -21,7 +19,7 @@ from .home import stamp
 from .local_voice import local_comment
 from .references import reference_comparison
 from .settings import CATEGORIES, car_name
-from .widgets import MINT, Metric, Page, button, card, cells, label, plot, row, table
+from .widgets import Page, button, card, cells, label, row, table
 
 
 def duration(sec):
@@ -467,68 +465,3 @@ class CoachPage(Page):
             lambda answer: show("Комментарий Ollama\n" + answer),
             lambda err: show("Ollama недоступна. " + err),
         )
-
-
-class Stats(Page):
-    def __init__(self):
-        super().__init__("Статистика")
-        self.races = Metric("Заезды", "Все записи режима")
-        self.laps = Metric("Круги", "Полностью записаны")
-        self.driven = Metric("Время", "Сумма длительностей")
-        self.body.addLayout(row(self.races, self.laps, self.driven))
-        box, lay = card("Результаты по трассам и автомобилям")
-        self.groups = table(["Трасса", "Автомобиль", "Заезды", "Круги", "Рекорд"])
-        self.groups.setMinimumHeight(120)
-        self.groups.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        lay.addWidget(self.groups)
-        self.body.addWidget(box)
-        box, lay = card("Динамика лучшего круга")
-        self.chart = plot("Номер заезда", "Время, с")
-        lay.addWidget(self.chart)
-        self.body.addWidget(box)
-        self.records = []
-        self.by_group = {}
-        self.groups.itemSelectionChanged.connect(self.chart_group)
-
-    def refresh(self, records):
-        self.records = records
-        self.draw()
-
-    def draw(self):
-        selected = self.records
-        self.races.value.setText(str(len(selected)))
-        self.laps.value.setText(str(sum(s["laps"] for s in selected)))
-        self.driven.value.setText(duration(sum(s["duration"] for s in selected)))
-        self.by_group = defaultdict(list)
-        for s in selected:
-            key = (s["track"] or f"Без названия · заезд {s['id']}", s["car"])
-            self.by_group[key].append(s)
-        self.groups.blockSignals(True)
-        self.groups.setRowCount(0)
-        for i, ((track, car), runs) in enumerate(self.by_group.items()):
-            best = min((s["best"] for s in runs if s["best"]), default=None)
-            cells(
-                self.groups,
-                i,
-                [track, car_name(car), len(runs), sum(s["laps"] for s in runs), laptime(best)],
-            )
-        if self.groups.rowCount():
-            self.groups.selectRow(0)
-        self.groups.blockSignals(False)
-        self.chart_group()
-
-    def chart_group(self):
-        self.chart.clear()
-        i = self.groups.currentRow()
-        if 0 <= i < len(self.by_group):
-            runs = sorted(
-                (s for s in list(self.by_group.values())[i] if s["best"]), key=lambda s: s["id"]
-            )
-            if runs:
-                self.chart.plot(
-                    [s["id"] for s in runs],
-                    [s["best"] / 1000 for s in runs],
-                    pen=pg.mkPen(MINT, width=2),
-                    symbol="o",
-                    symbolBrush=MINT,
-                )

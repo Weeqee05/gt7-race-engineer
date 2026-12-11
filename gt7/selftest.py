@@ -2,6 +2,7 @@
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from struct import pack_into
 from time import monotonic, sleep
@@ -11,8 +12,10 @@ from PySide6.QtCore import QPointF, Qt
 
 from .demo import RATE, TRACK, Demo
 from .engineer import Engineer
+from .network import Diagnostics
 from .protocol import parse
 from .recording import Recorder
+from .runtime import View
 
 
 def exercise(qapp, w):
@@ -141,6 +144,39 @@ def exercise(qapp, w):
     wait(lambda: w.rt.state()[0].paused and abs(w.rt.state()[0].playhead - position) < 0.05)
     require(w.stack.currentIndex() == 3, "Просмотр точки переключил страницу карты")
     w.stop()
+    w.go(7)
+    wait(lambda: w.stats.progress is not None)
+    require(w.stats.runs.rowCount() == 1, "Прогресс включил чужой заезд")
+    require(w.stats.runs.item(0, 5).text().startswith("-"), "Прогресс не показал выигрыш к эталону")
+
+    w.toggle_driving()
+    low_fuel = demo.frame(500)
+    low_fuel = replace(low_fuel, fuel=0.1, rpm=9000, tyres=(140, 140, 140, 140))
+    live = View(
+        mode="live",
+        status="Приём телеметрии",
+        frame=low_fuel,
+        elapsed=12.345,
+        delta=0.321,
+        pinned_delta=True,
+    )
+    w.live.render(live, Diagnostics(host="127.0.0.1"), [], None)
+    panel = w.live.driving_display
+    require(
+        w.live.full_display.isHidden() and not panel.isHidden(),
+        "Приборы остались в компактном режиме",
+    )
+    require(
+        panel.timer_value.text() == "0:12.345" and panel.delta_value.text() == "+0.321 с",
+        "Компактный режим не показал время и разницу",
+    )
+    require(panel.alert.text() == "В баке меньше 6 % топлива", "Неверный приоритет предупреждения")
+    panel.render(replace(live, status="Связь потеряна"), Diagnostics(), 95)
+    require(
+        panel.alert.text() == "Связь потеряна" and panel.timer_value.text() == "—",
+        "Экран показывает устаревшую телеметрию при потере связи",
+    )
+    w.toggle_driving()
     w.go(4)
     w.strategy.session.setCurrentIndex(w.strategy.session.findData(s["id"]))
     w.strategy.take()

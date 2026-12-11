@@ -52,6 +52,8 @@ QLabel[role="muted"] {color:#a2afb8;}
 QLabel[role="small"] {font-size:11px;color:#99a7b1;}
 QLabel[role="caption"] {font-size:10px;font-weight:650;color:#9faeb9;letter-spacing:1px;}
 QLabel[role="trackTitle"] {font-size:24px;font-weight:700;color:#f3f5f5;}
+QLabel[role="driverValue"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:48px;color:#f4f6f6;}
+QLabel[role="driverAlert"] {font-size:22px;font-weight:650;}
 QLabel[role="lapTime"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:52px;color:#fff4ea;}
 QLabel[role="lapDelta"] {font-family:"IBM Plex Mono",Consolas,monospace;font-size:17px;}
 QFrame#connectionCard {background:#171f25;border:1px solid #2e3840;border-left:3px solid #ff794d;border-radius:12px;}
